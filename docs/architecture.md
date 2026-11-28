@@ -127,6 +127,28 @@ after:      swap roles; FBOs reused, never reallocated
   3. Nothing clears the screen to black as a "default"; first boot and post-restore fade in.
 - Program cache holds all shipped presets (small count) — no compile/delete churn per cycle.
 
+### Director (implemented in M3)
+
+```
+HOLD ──(≤ 5 s of hold left, or a skip)──▶ PREWARM ──(program ready AND hold over / skip)──▶ CROSSFADE ──▶ HOLD
+```
+
+- **Pure TypeScript:** the Director makes no GL calls. Its only view of the engine is a `ProgramProvider` (`status(preset)` / `request(preset)`). Each activation carries a `slot` (0/1 = target A/B); the slots swap roles after every fade, so nothing is copied.
+- **Hold:** `cycleSeconds` (or the preset's `minHoldSeconds`, whichever is larger), counted from the end of the preset's fade-in.
+- **PREWARM:**
+  - If the candidate's program is still pending, the current preset keeps holding.
+  - After 10 s pending, a different candidate is tried.
+  - A failed program disables that preset for the session.
+- **CROSSFADE:** automatic fades use `fadeSeconds` with quintic smootherstep easing. Manual skips use `min(2 s, fadeSeconds)`.
+- **Skips during a fade** are queued until it finishes. Cutting a fade short would pop.
+- **Previous** pops a 16-entry history. Pausing stops automatic transitions; skips still work.
+- **Playlist:** a seeded shuffle bag that never repeats the same preset back to back.
+  - Each activation draws a new integer seed from the master RNG, so `?seed=N` reproduces the whole sequence.
+- **Program compilation:**
+  - The first preset compiles synchronously at boot.
+  - The others compile one per frame, never during a crossfade.
+  - Context restore rebuilds everything at once while the screen is blank anyway.
+
 ## 4. Resources, context loss, time precision
 
 ### ResourceRegistry
@@ -145,7 +167,7 @@ after:      swap roles; FBOs reused, never reallocated
 ### Time precision
 - Master clock is float64 from `performance.now()` deltas; `dt` clamped to 100 ms (no jumps after stalls/sleep).
 - `u_time` restarts at **0.0** each activation; with 30–60 s cycles it stays small.
-- Pinned preset (`P`): self-crossfade into the same preset (fresh `u_time = 0`, same seed/palette) when local time exceeds **1800 s on highp** or **120 s on mediump**. Because motion is phase-driven, the reset is invisible under the fade.
+- Self-crossfade: whenever the current preset's local time exceeds **1800 s on highp** or **120 s on mediump** (paused, or a very long cycle), it crossfades into the same preset with the same seed, palette and params but a fresh `u_time = 0`. The look is unchanged; the phases differ, so the result is a smooth blend between two states of the same scene, never a cut.
 - `u_phase` is computed as `fract()` in float64 on the CPU — exact regardless of session length.
 
 ### Long-session safeguards
@@ -192,6 +214,6 @@ Precedence: defaults ← `VITE_*` (build time) ← URL params (runtime, e.g. `?c
 |---|---|---|
 | M1 | Scaffold: git init, Vite + TS, legacy build, hygiene files, README, netlify.toml | `npm run build` passes; ES5 + CSP guards pass ✅ |
 | M2 | Engine: WebGL1 context, registry, clock, one test preset, loss/restore | `Shift+L` recovers with no visible glitch ✅ |
-| M3 | Director + crossfade + idle-frame compile | 2 presets cycle, no black frames |
+| M3 | Director + crossfade + idle-frame compile | 2 presets cycle, no black frames ✅ |
 | M4 | 4–5 light/medium presets, palettes, controls, kiosk | Full set runs on the LG TV |
 | M5 | Soak test (60 min, then 4 h) on the TV | Flat registry counts, flat heap, stable frame time |

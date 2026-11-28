@@ -32,3 +32,21 @@ export interface ShaderPreset {
   readonly timeScale?: number;
   readonly minHoldSeconds?: number;
 }
+
+/**
+ * One activation of a preset: everything that varies per activation, allocated
+ * once (never per frame). Produced by the Director, consumed by the Renderer.
+ */
+export interface PresetInstance {
+  readonly preset: ShaderPreset;
+  /** Master-clock seconds when activated; u_time = (now - activatedAt) * timeScale. */
+  readonly activatedAt: number;
+  /** Integer seed this activation was derived from (shown in HUD, reproducible). */
+  readonly seedInt: number;
+  /** u_seed in [0, 1). */
+  readonly seed: number;
+  /** 12 floats: cosine palette a, b, c, d. */
+  readonly palette: Float32Array;
+  /** Param values in Object.keys(preset.params) order. */
+  readonly params: Float32Array;
+}

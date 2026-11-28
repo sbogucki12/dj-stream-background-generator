@@ -1,14 +1,23 @@
 import { loadConfig, type AppConfig } from './config/config';
-import { PALETTE_FLOATS, generatePalette } from './director/palettes';
+import type { Slot } from './director/activation';
+import {
+  Director,
+  SELF_CROSSFADE_HIGHP,
+  SELF_CROSSFADE_MEDIUMP,
+  type ProgramProvider,
+  type ProgramStatus,
+} from './director/Director';
+import { Playlist } from './director/Playlist';
 import { Clock } from './engine/Clock';
 import { GLContext, type GLCaps, type RecoveryKind } from './engine/GLContext';
-import { Renderer, type PresetSlot } from './engine/Renderer';
-import { ResourceRegistry, type ResourceCounts } from './engine/ResourceRegistry';
+import { Renderer } from './engine/Renderer';
+import { ResourceRegistry, type Resource, type ResourceCounts } from './engine/ResourceRegistry';
+import type { RenderTarget } from './engine/RenderTarget';
 import { PRESETS } from './presets';
 import { TIER_RANK, type ShaderPreset } from './presets/types';
 import { Controls } from './ui/Controls';
 import { Overlay, showFallback } from './ui/Overlay';
-import { lerp, mulberry32, randomSeed } from './util/rng';
+import { mulberry32, randomSeed } from './util/rng';
 
 const FADE_IN_SECONDS = 0.6;
 const HUD_INTERVAL_SECONDS = 0.25;
@@ -21,6 +30,12 @@ export interface DebugApi {
   caps(): GLCaps | null;
   counts(): ResourceCounts;
   stats(): Record<string, number | string | boolean>;
+  director(): Record<string, number | string | boolean | null>;
+  next(): void;
+  prev(): void;
+  pause(): boolean;
+  /** Override the self-crossfade threshold (seconds) to test it quickly. */
+  setSelfCrossfadeAfter(seconds: number): void;
   loseContext(restoreAfterMs?: number | null): boolean;
 }
 
@@ -36,15 +51,9 @@ function formatDuration(seconds: number): string {
   return `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;
 }
 
-function pickPreset(config: AppConfig): ShaderPreset {
-  const allowed = PRESETS.filter((p) => TIER_RANK[p.tier] <= TIER_RANK[config.maxTier]);
-  const pool = allowed.length > 0 ? allowed : PRESETS;
-  if (config.presetId) {
-    const match = pool.filter((p) => p.id === config.presetId)[0];
-    if (match) return match;
-    console.warn(`[dj] ?preset=${config.presetId} not found; available: ${pool.map((p) => p.id).join(', ')}`);
-  }
-  return pool[0]!;
+function round(n: number, places: number): number {
+  const f = Math.pow(10, places);
+  return Math.round(n * f) / f;
 }
 
 class App {
@@ -53,8 +62,11 @@ class App {
   private readonly ctx: GLContext;
   private readonly overlay: Overlay;
   private readonly controls: Controls;
+  private readonly pool: readonly ShaderPreset[];
   private renderer: Renderer | null = null;
-  private slot: PresetSlot | null = null;
+  private director: Director | null = null;
+  /** Programs waiting to be compiled, one per idle frame. */
+  private readonly compileQueue: Resource<unknown>[] = [];
   private rafId: number | null = null;
   private resizeTimer: number | null = null;
   private fadeStart = 0;
@@ -70,6 +82,8 @@ class App {
     private readonly config: AppConfig,
     canvas: HTMLCanvasElement,
   ) {
+    const allowed = PRESETS.filter((p) => TIER_RANK[p.tier] <= TIER_RANK[config.maxTier]);
+    this.pool = allowed.length > 0 ? allowed : PRESETS;
     this.ctx = new GLContext(canvas, {
       onLost: () => this.onLost(),
       onRecovered: (gl, caps, kind) => this.onRecovered(gl, caps, kind),
@@ -77,6 +91,9 @@ class App {
     this.overlay = new Overlay(config.debug);
     this.controls = new Controls(
       {
+        next: () => this.director && this.director.requestNext(),
+        previous: () => this.director && this.director.requestPrevious(),
+        togglePause: () => this.togglePause(),
         toggleHud: () => this.overlay.toggle(),
         simulateLoss: () => this.simulateLoss(1000),
         simulateLossNoRestore: () => this.simulateLoss(null),
@@ -94,11 +111,36 @@ class App {
     const gl = this.ctx.gl;
     const caps = this.ctx.caps;
     this.registry.rebuildAll(gl);
-    this.renderer = new Renderer(this.registry);
-    this.renderer.setContext(gl);
-    this.slot = this.activate(pickPreset(this.config));
-    this.applySize();
+    const renderer = new Renderer(this.registry);
+    renderer.setContext(gl);
+    this.renderer = renderer;
 
+    const masterSeed = this.config.seed ?? randomSeed();
+    const rng = mulberry32(masterSeed);
+    const playlist = new Playlist(this.pool, rng);
+    let first = playlist.first(this.config.presetId);
+
+    // The first program is compiled synchronously so the very first frame has
+    // content; if it fails, fall through the playlist until one builds.
+    for (let i = 0; i < this.pool.length; i++) {
+      this.registry.ensureBuilt(renderer.programFor(first));
+      if (renderer.programStatus(first) === 'ready') break;
+      playlist.markFailed(first);
+      first = playlist.pickNext(first.id);
+    }
+
+    const programs: ProgramProvider = {
+      status: (p) => this.programStatus(p),
+      request: (p) => this.requestProgram(p, true),
+    };
+    const director = new Director(playlist, programs, this.config, rng, first, this.clock.elapsed);
+    director.selfCrossfadeAfter = caps.highp ? SELF_CROSSFADE_HIGHP : SELF_CROSSFADE_MEDIUMP;
+    this.director = director;
+
+    // Every other program compiles one per idle frame, long before it is needed.
+    for (const p of this.pool) this.requestProgram(p, false);
+
+    this.applySize();
     window.addEventListener('resize', this.onResize, false);
     window.addEventListener('pagehide', this.onPageHide, false);
     if (this.config.debug) this.installDebugApi();
@@ -108,7 +150,10 @@ class App {
         `${caps.renderer} | max texture ${caps.maxTextureSize} | ` +
         `context-loss test ${caps.canSimulateLoss ? 'available' : 'UNAVAILABLE'}`,
     );
-    console.info(`[dj] preset "${this.slot.preset.id}" seed=${this.slot.seed.toFixed(6)}`);
+    console.info(
+      `[dj] seed=${masterSeed} | presets ${this.pool.map((p) => p.id).join(', ')} | ` +
+        `cycle ${this.config.cycleSeconds}s fade ${this.config.fadeSeconds}s | first "${first.id}"`,
+    );
     const failures = this.registry.failures();
     if (failures.length > 0) console.error(`[dj] resource failures:\n  ${failures.join('\n  ')}`);
 
@@ -130,44 +175,59 @@ class App {
     if (window.__dj) delete window.__dj;
   }
 
-  /** Allocates everything a preset activation needs (never called per frame). */
-  private activate(preset: ShaderPreset): PresetSlot {
-    const renderer = this.renderer!;
-    const seedInt = this.config.seed ?? randomSeed();
-    const rng = mulberry32(seedInt);
-    const palette = new Float32Array(PALETTE_FLOATS);
-    generatePalette(rng, palette);
-    const keys = Object.keys(preset.params);
-    const params = new Float32Array(keys.length);
-    keys.forEach((k, i) => {
-      const spec = preset.params[k]!;
-      params[i] = lerp(spec.min, spec.max, rng());
-    });
-    return {
-      preset,
-      program: renderer.programFor(preset),
-      activatedAt: this.clock.elapsed, // u_time starts at 0.0
-      seed: rng(),
-      palette,
-      params,
-    };
+  private programStatus(p: ShaderPreset): ProgramStatus {
+    return this.renderer ? this.renderer.programStatus(p) : 'pending';
+  }
+
+  /** Queues a preset's program for idle-frame compilation (urgent = front of queue). */
+  private requestProgram(p: ShaderPreset, urgent: boolean): void {
+    if (!this.renderer || this.programStatus(p) !== 'pending') return;
+    const res = this.renderer.programFor(p);
+    const i = this.compileQueue.indexOf(res);
+    if (i >= 0) {
+      if (!urgent) return;
+      this.compileQueue.splice(i, 1);
+    }
+    if (urgent) this.compileQueue.unshift(res);
+    else this.compileQueue.push(res);
+  }
+
+  private target(slot: Slot): RenderTarget {
+    return slot === 0 ? this.renderer!.targetA : this.renderer!.targetB;
   }
 
   private readonly frame = (nowMs: number): void => {
     this.rafId = window.requestAnimationFrame(this.frame);
-    // The clock keeps running while the context is lost, so visuals resume in time.
+    // The clock and Director keep running while the context is lost, so
+    // visuals resume in time and in sequence.
     this.clock.tick(nowMs);
     this.recordFrame(this.clock.dt);
 
     const renderer = this.renderer;
-    const slot = this.slot;
-    if (!this.ctx.lost && renderer && slot) {
+    const director = this.director;
+    if (renderer && director) {
       const t = this.clock.elapsed;
-      const f = (t - this.fadeStart) / FADE_IN_SECONDS;
-      const fade = f >= 1 ? 1 : f <= 0 ? 0 : f * f * (3 - 2 * f);
-      // M2: single preset → target A, presented with mix 0. M3 adds B + crossfade.
-      if (renderer.drawPreset(slot, renderer.targetA, t, 1)) {
-        renderer.present(renderer.targetA, renderer.targetA, 0, fade);
+      director.tick(t);
+
+      if (!this.ctx.lost) {
+        // Compile at most one queued program per frame, never during a
+        // crossfade (a compile hitch mid-fade would be visible).
+        if (director.state !== 'crossfade' && this.compileQueue.length > 0) {
+          this.registry.ensureBuilt(this.compileQueue.shift()!);
+        }
+
+        const f = (t - this.fadeStart) / FADE_IN_SECONDS;
+        const fade = f >= 1 ? 1 : f <= 0 ? 0 : f * f * (3 - 2 * f);
+        const cur = director.current;
+        const front = this.target(cur.slot);
+        renderer.drawPreset(cur, front, t, 1);
+
+        const inc = director.incoming;
+        if (inc && renderer.drawPreset(inc, this.target(inc.slot), t, 1)) {
+          renderer.present(front, this.target(inc.slot), director.mix, fade);
+        } else {
+          renderer.present(front, front, 0, fade);
+        }
       }
     }
 
@@ -185,6 +245,13 @@ class App {
     this.frameIndex = (this.frameIndex + 1) % FPS_WINDOW;
   }
 
+  private togglePause(): boolean {
+    if (!this.director) return false;
+    const paused = this.director.togglePause(this.clock.elapsed);
+    console.info(`[dj] auto-cycling ${paused ? 'paused' : 'resumed'}`);
+    return paused;
+  }
+
   private onLost(): void {
     this.lossStartedMs = performance.now();
     this.registry.invalidateAll();
@@ -192,8 +259,11 @@ class App {
   }
 
   private onRecovered(gl: WebGLRenderingContext, caps: GLCaps, kind: RecoveryKind): void {
+    // rebuildAll also compiles every queued program, so the queue is moot.
     const { built, failed } = this.registry.rebuildAll(gl);
+    this.compileQueue.length = 0;
     if (this.renderer) this.renderer.setContext(gl);
+    if (this.director) this.director.selfCrossfadeAfter = caps.highp ? SELF_CROSSFADE_HIGHP : SELF_CROSSFADE_MEDIUMP;
     this.applySize();
     this.fadeStart = this.clock.elapsed;
     this.lastRecoveryMs = Math.round(performance.now() - this.lossStartedMs);
@@ -234,17 +304,36 @@ class App {
     this.dispose();
   };
 
+  private directorInfo(): Record<string, number | string | boolean | null> {
+    const d = this.director;
+    if (!d) return {};
+    const t = this.clock.elapsed;
+    const next = d.nextPreset;
+    return {
+      state: d.state,
+      current: d.current.preset.id,
+      currentSlot: d.current.slot,
+      currentSeed: d.current.seedInt,
+      next: next ? next.id : null,
+      mix: round(d.mix, 3),
+      fadeProgress: round(d.fadeProgress(t), 3),
+      holdRemaining: d.paused ? -1 : round(Math.max(0, d.holdRemaining(t)), 1),
+      presetTime: round(d.currentLocalTime(t), 2),
+      paused: d.paused,
+      transitions: d.transitions,
+      selfCrossfades: d.selfCrossfades,
+      abandonedCandidates: d.abandonedCandidates,
+      compileQueue: this.compileQueue.length,
+    };
+  }
+
   private stats(): Record<string, number | string | boolean> {
     const avgDt = this.frameSum / FPS_WINDOW;
-    const slot = this.slot;
-    const local = slot ? (this.clock.elapsed - slot.activatedAt) * (slot.preset.timeScale ?? 1) : 0;
     const r = this.renderer;
     return {
       fps: avgDt > 0 ? Math.round(1 / avgDt) : 0,
-      frameMs: Math.round(avgDt * 10000) / 10,
+      frameMs: round(avgDt * 1000, 1),
       uptimeSeconds: Math.round(this.clock.elapsed),
-      presetTime: Math.round(local * 100) / 100,
-      preset: slot ? slot.preset.id : 'none',
       contextLost: this.ctx.lost,
       losses: this.ctx.lossCount,
       restores: this.ctx.restoreCount,
@@ -257,12 +346,34 @@ class App {
 
   private hudText(): string {
     const s = this.stats();
+    const d = this.directorInfo();
     const caps = this.ctx.caps;
     const c = this.registry.counts();
     const failures = this.registry.failures();
+    const programs = this.pool
+      .map((p) => {
+        const st = this.programStatus(p);
+        return `${p.id} ${st === 'ready' ? 'ok' : st === 'failed' ? 'FAILED' : '...'}`;
+      })
+      .join('  ');
+
+    let director: string;
+    if (d['state'] === 'crossfade') {
+      director = `CROSSFADE ${Math.round(Number(d['fadeProgress']) * 100)}%  ${d['current']} -> ${d['next']}`;
+    } else if (d['paused']) {
+      director = `PAUSED   ${d['current']}${d['state'] === 'prewarm' ? `  (skip -> ${d['next']})` : ''}`;
+    } else {
+      director = `${String(d['state']).toUpperCase()}  ${d['current']}  next in ${d['holdRemaining']}s${
+        d['next'] ? ` -> ${d['next']}` : ''
+      }`;
+    }
+
     const lines = [
       `${s['fps']} fps  ${s['frameMs']} ms`,
-      `preset   ${s['preset']}  t=${s['presetTime']}s`,
+      `director ${director}`,
+      `preset   t=${d['presetTime']}s  seed ${d['currentSeed']}  slot ${d['currentSlot'] === 0 ? 'A' : 'B'}`,
+      `programs ${programs}${Number(d['compileQueue']) > 0 ? `  (queue ${d['compileQueue']})` : ''}`,
+      `cycles   ${d['transitions']} transitions  ${d['selfCrossfades']} self-fades`,
       `uptime   ${formatDuration(this.clock.elapsed)}`,
       `canvas   ${s['canvas']}  target ${s['target']} (x${this.config.renderScale})`,
       `gl       ${caps ? `${caps.contextName} ${caps.highp ? 'highp' : 'MEDIUMP'}` : '-'}`,
@@ -272,7 +383,11 @@ class App {
     ];
     if (this.ctx.lossCount > 0) lines.push(`recovery ${s['lastRecoveryMs']} ms`);
     if (failures.length > 0) lines.push(`ERRORS   ${failures.join(' | ')}`);
-    lines.push(this.config.debug ? 'H hud  Shift+L lose+restore  Shift+K lose (watchdog)' : 'H hud');
+    lines.push(
+      this.config.debug
+        ? 'Space/-> next  <- prev  P pause  H hud  Shift+L lose+restore  Shift+K lose (watchdog)'
+        : 'Space/-> next  <- prev  P pause  H hud',
+    );
     return lines.join('\n');
   }
 
@@ -282,6 +397,13 @@ class App {
       caps: () => this.ctx.caps,
       counts: () => this.registry.counts(),
       stats: () => this.stats(),
+      director: () => this.directorInfo(),
+      next: () => this.director && this.director.requestNext(),
+      prev: () => this.director && this.director.requestPrevious(),
+      pause: () => this.togglePause(),
+      setSelfCrossfadeAfter: (seconds: number) => {
+        if (this.director) this.director.selfCrossfadeAfter = seconds;
+      },
       loseContext: (restoreAfterMs: number | null = 1000) => this.simulateLoss(restoreAfterMs),
     };
   }

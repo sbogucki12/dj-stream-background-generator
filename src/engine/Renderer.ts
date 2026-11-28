@@ -1,4 +1,4 @@
-import type { ShaderPreset } from '../presets/types';
+import type { PresetInstance, ShaderPreset } from '../presets/types';
 import { writePhases } from './Clock';
 import { RenderTarget } from './RenderTarget';
 import type { Resource, ResourceRegistry } from './ResourceRegistry';
@@ -25,19 +25,7 @@ interface CompositeProgram {
   readonly fade: WebGLUniformLocation | null;
 }
 
-/** A preset activation: everything that varies per activation, allocated once. */
-export interface PresetSlot {
-  readonly preset: ShaderPreset;
-  readonly program: Resource<PresetProgram>;
-  /** Master-clock time (s) when activated; u_time = (now - activatedAt) * timeScale. */
-  activatedAt: number;
-  /** Seed in [0, 1). */
-  seed: number;
-  /** 12 floats: cosine palette a, b, c, d. */
-  readonly palette: Float32Array;
-  /** Param values, same order as Object.keys(preset.params). */
-  readonly params: Float32Array;
-}
+export type ProgramStatus = 'ready' | 'pending' | 'failed';
 
 const FULLSCREEN_TRIANGLE = new Float32Array([-1, -1, 3, -1, -1, 3]);
 
@@ -98,10 +86,12 @@ export class Renderer {
   }
 
   /**
-   * Returns the (cached) program for a preset, compiling it on first request.
+   * Returns the (cached) program resource for a preset. It is registered
+   * *deferred*: compilation happens when the caller invokes
+   * registry.ensureBuilt() (one per idle frame) or on the next rebuildAll().
    * Programs live for the whole session — no compile/delete churn per cycle.
    */
-  programFor(preset: ShaderPreset): Resource<PresetProgram> {
+  programFor(preset: ShaderPreset): Resource<unknown> {
     const cached = this.programs[preset.id];
     if (cached) return cached;
     const keys = Object.keys(preset.params);
@@ -123,9 +113,17 @@ export class Renderer {
         };
       },
       (gl, p) => gl.deleteProgram(p.linked.program),
+      true,
     );
     this.programs[preset.id] = res;
     return res;
+  }
+
+  programStatus(preset: ShaderPreset): ProgramStatus {
+    const res = this.programs[preset.id];
+    if (!res) return 'pending';
+    if (res.value) return 'ready';
+    return res.error !== null ? 'failed' : 'pending';
   }
 
   /** Canvas backing-store size and offscreen render scale. */
@@ -140,10 +138,11 @@ export class Renderer {
     this.targetB.resize(gl, w, h);
   }
 
-  /** Renders one preset slot into a target. Returns false if not drawable. */
-  drawPreset(slot: PresetSlot, target: RenderTarget, masterTime: number, intensity: number): boolean {
+  /** Renders one preset instance into a target. Returns false if not drawable. */
+  drawPreset(inst: PresetInstance, target: RenderTarget, masterTime: number, intensity: number): boolean {
     const gl = this.gl;
-    const prog = slot.program.value;
+    const res = this.programs[inst.preset.id];
+    const prog = res ? res.value : null;
     const rt = target.resource.value;
     if (!gl || !prog || !rt || !this.bindQuad(gl)) return false;
 
@@ -151,16 +150,16 @@ export class Renderer {
     gl.viewport(0, 0, target.width, target.height);
     gl.useProgram(prog.linked.program);
 
-    const local = (masterTime - slot.activatedAt) * (slot.preset.timeScale ?? 1);
+    const local = (masterTime - inst.activatedAt) * (inst.preset.timeScale ?? 1);
     writePhases(local, this.phases);
     gl.uniform1f(prog.time, local);
     gl.uniform4fv(prog.phase, this.phases);
-    gl.uniform1f(prog.seed, slot.seed);
+    gl.uniform1f(prog.seed, inst.seed);
     gl.uniform2f(prog.resolution, target.width, target.height);
-    gl.uniform3fv(prog.palette, slot.palette);
+    gl.uniform3fv(prog.palette, inst.palette);
     gl.uniform1f(prog.intensity, intensity);
     for (let i = 0; i < prog.params.length; i++) {
-      gl.uniform1f(prog.params[i] ?? null, slot.params[i] ?? 0);
+      gl.uniform1f(prog.params[i] ?? null, inst.params[i] ?? 0);
     }
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);

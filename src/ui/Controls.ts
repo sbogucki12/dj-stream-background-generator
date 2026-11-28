@@ -3,12 +3,16 @@
  * KeyboardEvent.key. Listeners go on `window`, never on the canvas, because the
  * canvas element can be replaced after an unrecoverable context loss.
  *
- * M2 binds HUD + debug context-loss keys; skip/pause/fullscreen land in M4.
+ * Fullscreen (F / click) lands in M4 with the kiosk module.
  */
 export const KEY = {
+  SPACE: 32,
+  LEFT: 37,
+  RIGHT: 39,
   H: 72,
   K: 75,
   L: 76,
+  P: 80,
   // LG Magic Remote color buttons (webOS keyCodes).
   RED: 403,
   GREEN: 404,
@@ -17,6 +21,9 @@ export const KEY = {
 } as const;
 
 export interface ControlActions {
+  next(): void;
+  previous(): void;
+  togglePause(): void;
   toggleHud(): void;
   /** Debug only: lose the context, restore after 1 s. */
   simulateLoss(): void;
@@ -39,14 +46,23 @@ export class Controls {
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const code = e.keyCode;
+    const a = this.actions;
     let handled = true;
 
-    if ((code === KEY.H && !e.shiftKey) || code === KEY.GREEN) {
-      this.actions.toggleHud();
-    } else if (this.debug && ((code === KEY.L && e.shiftKey) || code === KEY.BLUE)) {
-      this.actions.simulateLoss();
-    } else if (this.debug && code === KEY.K && e.shiftKey) {
-      this.actions.simulateLossNoRestore();
+    if (e.shiftKey) {
+      if (this.debug && code === KEY.L) a.simulateLoss();
+      else if (this.debug && code === KEY.K) a.simulateLossNoRestore();
+      else handled = false;
+    } else if (code === KEY.SPACE || code === KEY.RIGHT) {
+      a.next();
+    } else if (code === KEY.LEFT) {
+      a.previous();
+    } else if (code === KEY.P || code === KEY.RED) {
+      a.togglePause();
+    } else if (code === KEY.H || code === KEY.GREEN) {
+      a.toggleHud();
+    } else if (this.debug && code === KEY.BLUE) {
+      a.simulateLoss();
     } else {
       handled = false;
     }

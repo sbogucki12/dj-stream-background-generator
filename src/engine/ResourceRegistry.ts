@@ -30,17 +30,33 @@ export class ResourceRegistry {
   private gl: WebGLRenderingContext | null = null;
   private readonly entries: Entry<unknown>[] = [];
 
-  /** Builds a resource immediately if a live context is attached. */
+  /**
+   * Registers a resource. Builds it immediately if a live context is attached,
+   * unless `deferred` is set — then it is built later via ensureBuilt() (e.g.
+   * one shader program per idle frame) or by the next rebuildAll().
+   */
   create<T>(
     label: string,
     kinds: readonly ResourceKind[],
     build: (gl: WebGLRenderingContext) => T,
     destroy: (gl: WebGLRenderingContext, value: T) => void,
+    deferred = false,
   ): Resource<T> {
     const entry: Entry<T> = { label, kinds, value: null, error: null, build, destroy };
     this.entries.push(entry as Entry<unknown>);
-    if (this.gl) this.buildEntry(this.gl, entry as Entry<unknown>);
+    if (this.gl && !deferred) this.buildEntry(this.gl, entry as Entry<unknown>);
     return entry;
+  }
+
+  /**
+   * Builds a not-yet-built resource now. Returns true if it is (now) live.
+   * No-op while the context is lost, or if the last build failed.
+   */
+  ensureBuilt(resource: Resource<unknown>): boolean {
+    const entry = resource as Entry<unknown>;
+    if (entry.value !== null) return true;
+    if (!this.gl || entry.error !== null || this.entries.indexOf(entry) < 0) return false;
+    return this.buildEntry(this.gl, entry);
   }
 
   /** Deletes one resource and forgets its recipe. */
