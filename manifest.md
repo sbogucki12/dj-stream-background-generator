@@ -1,7 +1,7 @@
 # Project Manifest — Psychedelic DJ TV Backdrop
 
 ## Current State
-- **Phase:** M1 Scaffold — complete. Next: M2 Engine.
+- **Phase:** M2 Engine — complete (pending your on-device check). Next: M3 Director + crossfade.
 - **Architecture:** Approved 2026-11-27 (revision 2). See `docs/architecture.md`.
 - **Decided Stack:** Vite 8 + TypeScript (strict) + **WebGL1 / GLSL ES 1.00** fragment shaders. 100% client-side, zero-backend, offline-capable.
 - **Deployment:** Static build on Netlify (`netlify.toml`), viewed in an older LG Smart TV's built-in webOS browser.
@@ -26,25 +26,38 @@
 - CSP pins the single inline loader script's sha256; `scripts/verify-csp.mjs` fails the build if the hash drifts (e.g. after a plugin upgrade). `'unsafe-inline'` is a CSP1 fallback ignored by hash-aware browsers.
 - `build.target` is not set: plugin-legacy overrides it. Effective shipped syntax is ES5 (stricter than the originally requested es2017).
 
+## M2 Implementation Notes
+- Engine pipeline: preset → RenderTarget A (render scale) → composite (mix, fade, dither) → canvas. Target B is allocated now for M3's crossfade.
+- Steady-state GL objects: `buf 1, prog 2, tex 2, fbo 2`. This is the leak baseline for M5; it rises by +1 program per extra preset.
+- On context loss the rAF loop keeps running (clock continues) and skips GL. Resources are rebuilt from registry recipes, then a 0.6 s fade-in.
+- Watchdog replaces the `<canvas>` if no restore arrives within 3 s. Debug keys: `Shift+L`/Blue (lose + restore), `Shift+K` (lose, no restore).
+- Debug API `window.__dj` (`caps()`, `counts()`, `stats()`, `loseContext(ms|null)`) exists only when debug is on (default in dev; `?debug=1` in prod).
+- `npm run preview` serves Netlify's CSP and security headers (parsed from `netlify.toml`), so CSP issues surface locally.
+- Config URL params are parsed manually (no `URLSearchParams` before Chromium 49).
+- `vite.config.ts` is type-checked via `tsconfig.node.json` (Node types), so browser code stays on lib ES2017 + DOM.
+- Bundle sizes: entry 32 kB + polyfills 97 kB (ES5, ~47 kB gzipped total).
+
 ## Active Blockers
-- None for M2.
+- None for M3.
+- **Needs real device:** load the M2 build on the LG TV (LAN `npm run preview` URL or a Netlify deploy) with `?debug=1`. Record the HUD's `gl` precision line and `gpu` string, plus fps at render scale 0.5. This calibrates the M4 preset budget.
 - **Risk (verify on device in M4/M5):** old webOS lacks Screen Wake Lock; TV screensaver/auto power-off may need disabling in TV settings.
-- **Risk:** the polyfill bundle is smoke-tested in a Node VM only; first real-device load test happens once M2 renders something.
+- **Untested path:** the `mediump` fallback cannot be forced on desktop GPUs; it is first exercised on a device that lacks fragment highp.
 
 ## Milestones
 | # | Milestone | Status |
 |---|---|---|
 | M1 | Scaffold: git init, Vite + TS, legacy build, hygiene files, README, netlify.toml | ✅ Done 2026-11-27 |
-| M2 | Engine: WebGL1 context, ResourceRegistry, Clock, one test preset, context loss/restore | ⏭ Next |
-| M3 | Director + crossfade + idle-frame program compile | Planned |
+| M2 | Engine: WebGL1 context, ResourceRegistry, Clock, one test preset, context loss/restore | ✅ Done 2026-11-27 (desktop-verified) |
+| M3 | Director + crossfade + idle-frame program compile | ⏭ Next |
 | M4 | 4–5 light/medium presets, palettes, controls, kiosk | Planned |
 | M5 | Soak test on the TV (60 min, then 4 h) | Planned |
 
 ## Next Steps
-1. M2: implement `engine/` (GLContext, ResourceRegistry, ShaderCompiler, RenderTarget, Renderer, Clock) and `config/config.ts`, with one light test preset and `Shift+L` context-loss recovery.
-2. Deploy the M2 build to Netlify and load it on the LG TV as the first real-device check (legacy bundle + WebGL1 + reported fragment precision).
+1. On-device check of M2 on the LG TV (see README → "What to verify (M2)"); record precision, GPU string, fps.
+2. M3: `director/` (Director state machine, Playlist), crossfade via target B with smootherstep mix, idle-frame program compilation, self-crossfade for pinned presets, and a second light preset so cycling can be tested.
 
 ## Session Log
 - **2026-11-27:** Locked architecture to 100% procedural WebGL/GLSL shaders. Scoped out external museum APIs to guarantee offline reliability and zero copyright exposure on TikTok Live.
 - **2026-11-27:** Architecture approved (rev 2): retargeted to LG webOS browser — WebGL1, highp/mediump fallback, `u_time` from 0, render scale 0.5, light/medium tiers, Netlify, Magic Remote controls, no audio, MIT.
-- **2026-11-27:** M1 scaffold complete. `git init` (branch `main`), Vite 8 + TS 7 strict, legacy-only ES5 build with post-build ES5 + CSP verification, `netlify.toml` with strict CSP, `.gitignore`, `.env.example`, `.gitattributes`, `.editorconfig`, `.nvmrc`, MIT LICENSE, README. `npm run build` passes. Not yet committed.
+- **2026-11-27:** M1 scaffold complete. `git init` (branch `main`), Vite 8 + TS 7 strict, legacy-only ES5 build with post-build ES5 + CSP verification, `netlify.toml` with strict CSP, `.gitignore`, `.env.example`, `.gitattributes`, `.editorconfig`, `.nvmrc`, MIT LICENSE, README. `npm run build` passes. Committed as `c591808`.
+- **2026-11-27:** M2 engine complete. Verified in headless Chrome (SwiftShader, WebGL1, highp), on both `npm run dev` and `npm run preview`. The preview run used the production ES5/SystemJS bundle under the Netlify CSP. Results: renders the centered Radial Bloom with zero CSP violations and zero exceptions; 3 forced context losses (restore ~1010 ms, watchdog canvas replacement ~3020 ms, `Shift+L` keypress); GL object counts returned to `1/2/2/2` after each. Added favicon (fixes a 404) and a bfcache `pageshow` reload.

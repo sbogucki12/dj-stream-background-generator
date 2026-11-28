@@ -105,7 +105,7 @@ Uniforms are declared only in the fragment shader (GLSL ES 1.00 requires matchin
 
 1. **All periodic/oscillating motion uses `u_phase`** (e.g. `sin(TAU * u_phase.x)`), never `sin(u_time * k)`. Phases stay in [0,1), where even mediump has ~0.0005 absolute precision.
 2. `u_time` is only for slow monotonic drift (`u_time * 0.05`-style), so mediump quantization is invisible.
-3. Variety comes from `u_seed`, `u_p_*`, and `u_palette` — not from time offsets.
+3. Variety comes from `u_seed`, `u_p_*`, and `u_palette` — not from time offsets. The palette frequency `c` is integer-valued, so `palette(t)` is 1-periodic: adding any `u_phase` component to `t` never shows a seam when the phase wraps.
 4. Compose around `centeredUV()` origin (0,0) with radial/central symmetry so the 9:16 TikTok crop of the 16:9 TV always contains the focal point.
 5. GLSL ES 1.00 only: `gl_FragColor`, `texture2D`, `varying`; loops must have constant bounds; no dynamic array indexing except by loop index.
 
@@ -136,10 +136,11 @@ after:      swap roles; FBOs reused, never reallocated
 - Debug HUD shows `registry.counts()`; these must stay flat during soak tests.
 
 ### webglcontextlost / restored
-1. `contextlost`: `preventDefault()`, cancel rAF, invalidate handles (no `delete*` on a lost context). Clock and Director continue on CPU.
+1. `contextlost`: `preventDefault()`, invalidate handles (no `delete*` on a lost context). The rAF loop keeps running but skips every GL call, so the Clock and Director continue on the CPU. *(Implemented in M2. This replaces the original "cancel rAF", which would have stopped the clock.)*
 2. `contextrestored`: rebuild from recipes, reapply Director state, fade in.
 3. Watchdog: no restore within 3 s → replace the `<canvas>` and create a fresh context.
-4. `Shift+L` (debug) triggers `WEBGL_lose_context` when the extension exists; restores after 1 s.
+4. `Shift+L` / Blue (debug) triggers `WEBGL_lose_context` when the extension exists and restores after 1 s. `Shift+K` (debug) loses the context without restoring, to exercise the watchdog. Both are also available as `__dj.loseContext(ms | null)`.
+5. Input listeners live on `window`, never on the canvas, because the watchdog can replace the canvas element.
 
 ### Time precision
 - Master clock is float64 from `performance.now()` deltas; `dt` clamped to 100 ms (no jumps after stalls/sleep).
@@ -190,7 +191,7 @@ Precedence: defaults ← `VITE_*` (build time) ← URL params (runtime, e.g. `?c
 | # | Milestone | Done when |
 |---|---|---|
 | M1 | Scaffold: git init, Vite + TS, legacy build, hygiene files, README, netlify.toml | `npm run build` passes; ES5 + CSP guards pass ✅ |
-| M2 | Engine: WebGL1 context, registry, clock, one test preset, loss/restore | `Shift+L` recovers with no visible glitch |
+| M2 | Engine: WebGL1 context, registry, clock, one test preset, loss/restore | `Shift+L` recovers with no visible glitch ✅ |
 | M3 | Director + crossfade + idle-frame compile | 2 presets cycle, no black frames |
 | M4 | 4–5 light/medium presets, palettes, controls, kiosk | Full set runs on the LG TV |
 | M5 | Soak test (60 min, then 4 h) on the TV | Flat registry counts, flat heap, stable frame time |

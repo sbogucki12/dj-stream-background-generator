@@ -2,7 +2,7 @@
 
 A 100% procedural, zero-copyright psychedelic visual backdrop for the TV behind a DJ setup on TikTok Live. Every pixel is generated at runtime by GLSL shaders. There are no images, videos, external APIs, or third-party assets.
 
-> **Status:** M1 — Scaffold complete. The rendering engine lands in M2. See [`manifest.md`](manifest.md) for live project state and [`docs/architecture.md`](docs/architecture.md) for the approved design.
+> **Status:** M2 — WebGL1 engine with one test preset and context-loss recovery. The Director and crossfades land in M3. See [`manifest.md`](manifest.md) for live project state and [`docs/architecture.md`](docs/architecture.md) for the approved design.
 
 ## Goals
 
@@ -23,6 +23,44 @@ npm run build     # type-check, build, downlevel legacy bundle to ES5, verify CS
 npm run preview   # serve the production build locally
 npm run verify    # re-run the ES5 + CSP checks against dist/
 ```
+
+## Testing locally
+
+| Mode | Command | URL | What runs |
+|---|---|---|---|
+| Dev | `npm run dev` | http://localhost:5173/ | Native ESM + hot reload. HUD and debug keys are **on** by default. No CSP. |
+| Production | `npm run build && npm run preview` | http://localhost:4173/?debug=1 | The exact ES5 bundle the TV gets, served with the **same CSP and security headers as Netlify**. Add `?debug=1` for the HUD and debug keys. |
+
+Both servers also listen on your LAN. Vite prints a `Network:` URL, so you can open it on the TV's browser at home before deploying.
+
+Useful URL parameters: `?debug=1`, `?seed=1234` (repeatable palette and params), `?scale=0.75`, `?preset=radial-bloom`.
+
+### What to verify (M2)
+
+1. **HUD** (top-left; press `H` or the Magic Remote's Green button to toggle):
+   - `gl webgl highp`. `MEDIUMP` means the fallback path; it's fine, just note it.
+   - `canvas` equals the window size × DPR (capped at 1); `target` is half of it at the default `x0.5` scale.
+   - `gl objs buf 1 prog 2 tex 2 fbo 2`. **These numbers must never change.** Not over time, and not after any recovery test.
+   - The dashed lines mark the 9:16 TikTok crop. The bloom's center should sit inside it.
+2. **Console** on load (DevTools → Console):
+   - `[dj] webgl ready | fragment highp | <GPU> | max texture … | context-loss test available`
+   - `[dj] preset "radial-bloom" seed=…`
+   - No errors. In preview mode there must be **no CSP violation messages**.
+3. **Context loss with restore**: press `Shift+L`, the Blue remote button, or run `__dj.loseContext()` in the console.
+   - The screen goes blank for about 1 s, then fades back in. The animation continues from where the clock is (it doesn't restart).
+   - Console: `context lost (#1)` → `context restored after ~1010 ms | rebuilt 5 resources, 0 failed`.
+   - HUD: `restores 1`, and `gl objs` is the same as before.
+4. **Watchdog (no restore)**: press `Shift+K` or run `__dj.loseContext(null)`.
+   - After about 3 s the canvas is replaced and visuals fade back in.
+   - Console: `no restore within 3000 ms; replaced canvas (#1)` → `context replaced after ~3010 ms | rebuilt 5 resources, 0 failed`.
+   - HUD: `replaced 1`, and `gl objs` is the same.
+5. **Resize** the window: the image stays centered and `canvas`/`target` update within about ¼ s. Nothing flashes or stretches.
+6. **Console inspection** (debug mode only):
+   - `__dj.caps()`: renderer, precision, limits.
+   - `__dj.counts()`: live GL objects.
+   - `__dj.stats()`: fps, uptime, preset time, loss/restore/replacement counters.
+
+Without `?debug=1` in production, the HUD is hidden, the debug keys do nothing, and `window.__dj` doesn't exist.
 
 ## Configuration
 
@@ -49,6 +87,9 @@ Copy `.env.example` to `.env` to change build-time defaults. URL parameters over
 | Pause / resume cycling | `P` | Red |
 | Toggle HUD / crop guide | `H` | Green |
 | Context-loss test (debug only) | `Shift+L` | Blue |
+| Context loss without restore, which tests the watchdog (debug only) | `Shift+K` | — |
+
+As of M2, only `H`/Green and the debug keys are wired up. The rest land in M4.
 
 ## Deployment (Netlify)
 
@@ -72,14 +113,18 @@ This project is built in collaboration with two AI assistants, coordinated throu
 ## Project structure
 
 ```
-docs/architecture.md   approved design (pipeline, uniforms, lifecycle)
-scripts/               post-build guards (ES5 legacy bundle, CSP hashes)
-public/style.css       static stylesheet (kept out of JS for CSP)
-src/main.ts            bootstrap
-src/vite-env.d.ts      typed VITE_* config contract
+docs/architecture.md        approved design (pipeline, uniforms, lifecycle)
+scripts/                    post-build guards (ES5 legacy bundle, CSP hashes)
+public/                     static stylesheet + favicon (kept out of JS for CSP)
+src/main.ts                 bootstrap, frame loop, HUD text, debug API
+src/config/config.ts        defaults ← VITE_* ← URL params
+src/engine/                 WebGL1: GLContext, ResourceRegistry, ShaderCompiler,
+                            RenderTarget, Renderer, Clock, glsl/
+src/director/palettes.ts    cosine palette generator
+src/presets/                ShaderPreset types, GLSL prelude, presets
+src/ui/                     Overlay (HUD + 9:16 guide), Controls
+src/util/rng.ts             seeded PRNG
 ```
-
-The engine, director, presets, and UI modules will be added in M2–M4, following `docs/architecture.md`.
 
 ## Copyright policy
 

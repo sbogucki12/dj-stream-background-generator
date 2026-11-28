@@ -10,14 +10,15 @@
   },
   "scripts": {
     "dev": "vite",
-    "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build && node scripts/legacy-es5.mjs && node scripts/verify-csp.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
+    "build": "npm run typecheck && vite build && node scripts/legacy-es5.mjs && node scripts/verify-csp.mjs",
     "preview": "vite preview",
     "verify": "node scripts/legacy-es5.mjs --check && node scripts/verify-csp.mjs"
   },
   "devDependencies": {
     "@babel/core": "^8.1.4",
     "@babel/preset-env": "^8.1.4",
+    "@types/node": "^22.20.7",
     "@vitejs/plugin-legacy": "^8.2.4",
     "terser": "^5.51.4",
     "typescript": "^7.0.2",
