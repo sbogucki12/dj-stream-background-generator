@@ -1,0 +1,196 @@
+# Architecture — dj_stream_background
+
+Status: **Approved** (2026-11-27), revision 2 — retargeted to LG webOS TV browser.
+
+## 0. Target platform
+
+| Aspect | Decision |
+|---|---|
+| Hosting | Static build deployed to Netlify |
+| Playback | Older LG Smart TV, built-in webOS browser (old Chromium, weak GPU) |
+| Input | No keyboard. LG Magic Remote (pointer click + arrow/OK/color keys). Keyboard bindings still work on desktop for development |
+| Graphics API | **WebGL1 / GLSL ES 1.00** (no WebGL2 features) |
+| JS target | **Legacy-only ES5 bundle** (SystemJS + core-js) via `@vitejs/plugin-legacy`, `renderModernChunks: false`, `targets: chrome >= 38` — shipped to all browsers |
+| Defaults | `VITE_RENDER_SCALE=0.5`, `VITE_DPR_CAP=1`, `VITE_MAX_TIER=medium` |
+| Audio | Out of scope. No microphone, no permission prompts of any kind |
+| License | MIT |
+
+**Why legacy-only:** webOS 3.x–4.x ships Chromium 38–53. ES modules (`<script type="module">`) arrived in Chromium 61, so a module-only build would render a blank page on those TVs. Shipping only the ES5 bundle means the desktop production preview runs exactly the TV code. It also avoids plugin-legacy's modern-detection script (`import 'data:…'`), which a strict CSP blocks, causing a double boot. Vite 8's oxc minifier and the bundler's CJS wrapper re-introduce ES2015 syntax, so we use `minify: 'terser'` plus `scripts/legacy-es5.mjs` (Babel downlevel, then an AST check that fails the build on any ES2015+ syntax). CSS is a static `public/style.css`, because legacy builds inject CSS through `<style>`, which CSP blocks.
+
+## 1. Directory structure & module boundaries
+
+```
+dj_stream_background/
+├─ index.html                  # single <canvas>, no external assets
+├─ vite.config.ts              # base './', es2017 target, plugin-legacy
+├─ netlify.toml                # build cmd, publish dir, security + cache headers
+├─ tsconfig.json               # strict
+├─ .gitignore  .env.example  README.md  manifest.md  LICENSE
+├─ docs/architecture.md        # this file
+└─ src/
+   ├─ main.ts                  # bootstrap only: config → engine → controls; auto-starts
+   ├─ vite-env.d.ts            # typed VITE_* env contract
+   ├─ config/config.ts         # defaults ← import.meta.env ← URL params, validated
+   ├─ engine/                  # knows WebGL, knows nothing about specific presets
+   │  ├─ GLContext.ts          # WebGL1 context, capability probe, loss/restore lifecycle
+   │  ├─ ResourceRegistry.ts   # owns every GL object; recipes for rebuild; dispose
+   │  ├─ ShaderCompiler.ts     # prelude injection, compile + link, error reporting
+   │  ├─ RenderTarget.ts       # FBO + RGBA8 texture, NPOT-safe params, resize
+   │  ├─ Renderer.ts           # preset → FBO pass(es), composite → screen
+   │  ├─ Clock.ts              # float64 master clock, preset-local time, phases
+   │  └─ QualityGovernor.ts    # frame-time EMA → render scale / freeze-outgoing
+   ├─ director/                # knows presets & timing, knows nothing about GL
+   │  ├─ Director.ts           # HOLD → PREWARM → CROSSFADE → HOLD state machine
+   │  ├─ Playlist.ts           # seeded shuffle, no immediate repeats, tier filter
+   │  └─ palettes.ts           # cosine palette generator
+   ├─ presets/
+   │  ├─ index.ts              # registry array of ShaderPreset
+   │  ├─ _prelude.glsl         # precision block, shared uniforms, helpers
+   │  └─ <presetId>/{preset.ts, frag.glsl}
+   ├─ ui/
+   │  ├─ Controls.ts           # keyboard + Magic Remote (keyCode-based) + click
+   │  ├─ Overlay.ts            # HUD: FPS, preset, registry counts, 9:16 crop guide
+   │  └─ Kiosk.ts              # feature-detected fullscreen, wake lock, cursor hide
+   └─ util/{rng.ts, math.ts}
+```
+
+Boundary rule: `director/` emits intents and never touches GL; `engine/` executes and never decides timing; `presets/` are pure data + GLSL. GLSL is imported with Vite's `?raw` suffix.
+
+## 2. `ShaderPreset` interface & uniform contract
+
+```ts
+export type QualityTier = 'light' | 'medium' | 'heavy';
+
+export interface ParamSpec { min: number; max: number; default: number; }
+
+export interface ShaderPreset {
+  readonly id: string;                 // kebab-case, used in ?preset=
+  readonly name: string;               // HUD label
+  readonly fragment: string;           // GLSL ES 1.00 body; no precision block, no prelude
+  readonly tier: QualityTier;          // only light/medium ship by default
+  readonly params: Readonly<Record<string, ParamSpec>>; // → uniform float u_p_<key>
+  readonly timeScale?: number;         // default 1.0
+  readonly minHoldSeconds?: number;
+}
+```
+
+### Prelude (injected by the engine, every preset)
+
+```glsl
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+  #define DJ_HIGHP 1
+#else
+  precision mediump float;
+#endif
+```
+
+The engine never refuses to start for lack of `highp`; it records the result for the HUD and adjusts the Director (see §4).
+
+### Uniforms
+
+| Uniform | Type | Meaning |
+|---|---|---|
+| `u_time` | `float` | Preset-local seconds, **starts at 0.0** on every activation |
+| `u_phase` | `vec4` | `fract(t / {8, 16, 32, 64}s)`, computed in float64 on CPU |
+| `u_seed` | `float` | Per-activation random in [0,1) — the primary source of variety |
+| `u_resolution` | `vec2` | FBO pixel size (not canvas size) |
+| `u_palette[4]` | `vec3` | Cosine palette a, b, c, d (regenerated per activation) |
+| `u_intensity` | `float` | Global energy multiplier |
+| `u_p_*` | `float` | Randomized preset params |
+
+Uniforms are declared only in the fragment shader (GLSL ES 1.00 requires matching precision for uniforms shared across stages; we avoid sharing).
+
+### Preset authoring rules (enforced in review)
+
+1. **All periodic/oscillating motion uses `u_phase`** (e.g. `sin(TAU * u_phase.x)`), never `sin(u_time * k)`. Phases stay in [0,1), where even mediump has ~0.0005 absolute precision.
+2. `u_time` is only for slow monotonic drift (`u_time * 0.05`-style), so mediump quantization is invisible.
+3. Variety comes from `u_seed`, `u_p_*`, and `u_palette` — not from time offsets.
+4. Compose around `centeredUV()` origin (0,0) with radial/central symmetry so the 9:16 TikTok crop of the 16:9 TV always contains the focal point.
+5. GLSL ES 1.00 only: `gl_FragColor`, `texture2D`, `varying`; loops must have constant bounds; no dynamic array indexing except by loop index.
+
+## 3. Crossfade pipeline (WebGL1)
+
+```
+HOLD:       preset A → FBO_A                       → composite(A)      → screen
+CROSSFADE:  preset A → FBO_A, preset B → FBO_B     → composite(A,B,α)  → screen
+after:      swap roles; FBOs reused, never reallocated
+```
+
+- Two persistent FBOs, `RGBA / UNSIGNED_BYTE` (guaranteed renderable in WebGL1), `CLAMP_TO_EDGE` + `LINEAR`, no mipmaps (NPOT-safe). Reallocated only on resize (debounced 250 ms) or context restore. Framebuffer completeness checked on every (re)allocation.
+- Fullscreen triangle in a plain `ARRAY_BUFFER`; no VAO dependency (`OES_vertex_array_object` is not assumed).
+- Composite: `α = smootherstep(progress)`, upscales from render scale to canvas, light ordered dither to hide 8-bit banding.
+- **Weak-GPU fallback — freeze outgoing:** a crossfade doubles fill cost. When the QualityGovernor is at its lowest render scale, the outgoing preset stops re-rendering during the fade (FBO_A is held as a still frame while B fades in), so transition cost ≈ HOLD cost.
+- **No black frames:**
+  1. `KHR_parallel_shader_compile` is not assumed. Instead, the first preset is compiled and shown immediately on load; remaining programs are compiled **one per idle frame** afterwards and cached for the whole session. Transitions therefore never compile. A preset whose program fails to compile/link is dropped from the playlist (logged once).
+  2. A crossfade begins only if the target program is linked and valid.
+  3. Nothing clears the screen to black as a "default"; first boot and post-restore fade in.
+- Program cache holds all shipped presets (small count) — no compile/delete churn per cycle.
+
+## 4. Resources, context loss, time precision
+
+### ResourceRegistry
+- Every GL object is created via the registry, which stores a recipe beside the handle.
+- `disposeAll()` deletes in order: framebuffers → textures → programs → shaders → buffers. Called on `pagehide`/`beforeunload` and on Vite HMR `dispose`.
+- Zero allocations in the frame loop: cached uniform locations, preallocated `Float32Array`s, ring-buffer stats, no per-frame logging.
+- Debug HUD shows `registry.counts()`; these must stay flat during soak tests.
+
+### webglcontextlost / restored
+1. `contextlost`: `preventDefault()`, cancel rAF, invalidate handles (no `delete*` on a lost context). Clock and Director continue on CPU.
+2. `contextrestored`: rebuild from recipes, reapply Director state, fade in.
+3. Watchdog: no restore within 3 s → replace the `<canvas>` and create a fresh context.
+4. `Shift+L` (debug) triggers `WEBGL_lose_context` when the extension exists; restores after 1 s.
+
+### Time precision
+- Master clock is float64 from `performance.now()` deltas; `dt` clamped to 100 ms (no jumps after stalls/sleep).
+- `u_time` restarts at **0.0** each activation; with 30–60 s cycles it stays small.
+- Pinned preset (`P`): self-crossfade into the same preset (fresh `u_time = 0`, same seed/palette) when local time exceeds **1800 s on highp** or **120 s on mediump**. Because motion is phase-driven, the reset is invisible under the fade.
+- `u_phase` is computed as `fract()` in float64 on the CPU — exact regardless of session length.
+
+### Long-session safeguards
+- QualityGovernor: render scale steps `0.5 → 0.4 → 0.33` on sustained frame-time overrun (>3 s), recovers slowly with hysteresis, then enables freeze-outgoing. `VITE_RENDER_SCALE` sets the starting/maximum scale.
+- `devicePixelRatio` capped at `VITE_DPR_CAP` (default 1).
+- Wake lock: feature-detected `navigator.wakeLock`, re-requested on `visibilitychange`. Absent on old webOS — **risk to verify on device**: if the TV screensaver triggers during a set, disable it in TV settings (documented in README).
+
+## 5. Compatibility rules (old Chromium)
+
+- Every non-baseline API is feature-detected and wrapped; failure is silent and non-fatal:
+  - Fullscreen: `requestFullscreen` → `webkitRequestFullscreen` → no-op.
+  - Wake lock: `'wakeLock' in navigator` → else no-op.
+  - `WEBGL_lose_context`, `OES_standard_derivatives`: optional.
+- Keyboard input uses `keyCode` (Chromium < 51 lacks `KeyboardEvent.key`).
+- No `ResizeObserver` dependency (Chromium 64+); use `resize` event with debounce.
+- Shipped JS: ES5 only, verified at build time (`npm run build` / `npm run verify`). TypeScript `lib` is pinned to `ES2017` + `DOM`, so newer built-ins are a type error even though core-js would polyfill many of them.
+
+## 6. Controls
+
+Auto-starts on page load with zero interaction.
+
+| Action | Keyboard | Magic Remote |
+|---|---|---|
+| Toggle fullscreen | `F` | Click canvas (pointer) |
+| Skip to next preset | `Space` / `→` | OK (keyCode 13) / Right |
+| Previous preset | `←` | Left |
+| Pause/resume cycling | `P` | Red (403) |
+| Toggle HUD / crop guide | `H` | Green (404) |
+| Context-loss test (debug only) | `Shift+L` | Blue (406), debug only |
+
+Fullscreen requires a user gesture, so it can only be toggled by a click/keypress, never automatically. On webOS the browser's own full-screen view mode is the fallback.
+
+## 7. Config
+
+Precedence: defaults ← `VITE_*` (build time) ← URL params (runtime, e.g. `?cycle=30&preset=neon-tunnel&debug=1`). All `VITE_*` values are embedded in the public bundle — never put secrets there; the app requires none.
+
+## 8. Deployment (Netlify)
+
+`netlify.toml`: `npm run build`, publish `dist`, pinned Node version, SPA fallback redirect, immutable caching for `/assets/*`, `no-cache` for `index.html`, and security headers (CSP `default-src 'none'`, `script-src 'self'` + the sha256 of plugin-legacy's single inline loader, with `'unsafe-inline'` as a CSP1 fallback that hash-aware browsers ignore; `scripts/verify-csp.mjs` fails the build if the hash drifts; `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy` denying camera/microphone/geolocation).
+
+## 9. Milestones
+
+| # | Milestone | Done when |
+|---|---|---|
+| M1 | Scaffold: git init, Vite + TS, legacy build, hygiene files, README, netlify.toml | `npm run build` passes; ES5 + CSP guards pass ✅ |
+| M2 | Engine: WebGL1 context, registry, clock, one test preset, loss/restore | `Shift+L` recovers with no visible glitch |
+| M3 | Director + crossfade + idle-frame compile | 2 presets cycle, no black frames |
+| M4 | 4–5 light/medium presets, palettes, controls, kiosk | Full set runs on the LG TV |
+| M5 | Soak test (60 min, then 4 h) on the TV | Flat registry counts, flat heap, stable frame time |

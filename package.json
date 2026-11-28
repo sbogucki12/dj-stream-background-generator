@@ -1,0 +1,26 @@
+{
+  "name": "dj_stream_background",
+  "version": "0.1.0",
+  "private": true,
+  "description": "100% procedural WebGL1/GLSL psychedelic backdrop for a DJ livestream TV.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build && node scripts/legacy-es5.mjs && node scripts/verify-csp.mjs",
+    "preview": "vite preview",
+    "verify": "node scripts/legacy-es5.mjs --check && node scripts/verify-csp.mjs"
+  },
+  "devDependencies": {
+    "@babel/core": "^8.1.4",
+    "@babel/preset-env": "^8.1.4",
+    "@vitejs/plugin-legacy": "^8.2.4",
+    "terser": "^5.51.4",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
+  }
+}

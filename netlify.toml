@@ -1,0 +1,50 @@
+# Netlify deployment for dj_stream_background (static, zero-backend).
+
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+# Single-page app: unknown paths serve the app instead of a 404.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# Security headers for every response.
+#
+# CSP notes:
+# - The only inline script is plugin-legacy's SystemJS entry loader; its hash is
+#   pinned here and verified against the build by scripts/verify-csp.mjs.
+# - 'unsafe-inline' is a deliberate CSP Level 1 fallback for very old Chromium
+#   (< 40) that predates hash sources. Browsers supporting hashes (CSP2+) MUST
+#   ignore 'unsafe-inline' when a hash is present, so modern browsers stay strict.
+# - No network access is needed at runtime: everything is procedural.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Content-Security-Policy = "default-src 'none'; script-src 'self' 'sha256-tQjf8gvb2ROOMapIxFvFAYBeUJ0v1HCbOcSmDNXGtDo=' 'unsafe-inline'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "DENY"
+    Referrer-Policy = "no-referrer"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    Cross-Origin-Opener-Policy = "same-origin"
+
+# Content-hashed bundles never change: cache forever.
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+# Entry points must always revalidate so the TV picks up new deploys.
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "no-cache"
+
+[[headers]]
+  for = "/style.css"
+  [headers.values]
+    Cache-Control = "no-cache"
