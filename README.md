@@ -2,7 +2,7 @@
 
 A 100% procedural, zero-copyright psychedelic visual backdrop for the TV behind a DJ setup on TikTok Live. Every pixel is generated at runtime by GLSL shaders. There are no images, videos, external APIs, or third-party assets.
 
-> **Status:** M4 — Five presets cycle with seamless crossfades, and adaptive quality is active. Full keyboard and Magic Remote controls work, along with fullscreen, wake lock and cursor hiding. Next: M5 soak test on the TV. See [`manifest.md`](manifest.md) for live project state and [`docs/architecture.md`](docs/architecture.md) for the approved design.
+> **Status:** M4 — Five presets cycle with seamless crossfades, and adaptive quality is active. Full keyboard and Magic Remote controls work, along with fullscreen, wake lock and cursor hiding. Verified on an LG webOS TV (Mali-G52): 59 fps during crossfades at quality level L0. Next: M5 soak test on the TV. See [`manifest.md`](manifest.md) for live project state and [`docs/architecture.md`](docs/architecture.md) for the approved design.
 
 ## Goals
 
@@ -103,7 +103,15 @@ The pointer auto-hides after 3 s. A screen wake lock is requested where the brow
 
 ## Deployment (Netlify)
 
-Connect the repo to Netlify. Everything is configured in [`netlify.toml`](netlify.toml): build command, publish directory, Node version, SPA fallback, caching, and a strict Content Security Policy. Then open the site URL in the TV's web browser.
+Everything is configured in [`netlify.toml`](netlify.toml): build command, publish directory, Node version, SPA fallback, caching, and a strict Content Security Policy. No environment variables are required.
+
+1. In Netlify, choose **Add new site → Import an existing project → GitHub**, then pick this repository.
+2. Leave the detected settings as they are. They come from `netlify.toml`: build command `npm run build`, publish directory `dist`, Node 22.
+3. Deploy. The build fails loudly if the ES5 or CSP guards fail, so a green deploy means the TV bundle is valid.
+4. On the TV, open the site URL and bookmark it. Click once (or press OK) for fullscreen.
+5. To inspect on the TV, append `?debug=1` to show the HUD and enable the debug keys. Without it, the HUD is hidden and can be toggled with `H`/Green.
+
+To change defaults without editing code, set `VITE_*` variables in **Site configuration → Environment variables** and redeploy, or use URL parameters per device.
 
 ### TV compatibility notes
 
