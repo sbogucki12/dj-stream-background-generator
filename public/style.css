@@ -13,10 +13,11 @@ body {
   height: 100%;
 }
 
-/* Debug HUD: large enough to read on a TV from across the room. */
+/* Debug HUD: large enough to read on a TV from across the room. Anchored
+   bottom-left because the webOS browser's address bar covers the top edge. */
 #hud {
   position: fixed;
-  top: 16px;
+  bottom: 16px;
   left: 16px;
   margin: 0;
   padding: 10px 14px;
@@ -56,4 +57,10 @@ body {
 
 .hidden {
   display: none;
+}
+
+/* Auto-hidden Magic Remote / mouse pointer (see ui/Kiosk.ts). */
+body.hide-cursor,
+body.hide-cursor * {
+  cursor: none;
 }

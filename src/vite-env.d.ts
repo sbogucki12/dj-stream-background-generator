@@ -9,6 +9,7 @@ interface ImportMetaEnv {
   readonly VITE_DPR_CAP?: string;
   readonly VITE_MAX_TIER?: string;
   readonly VITE_DEBUG_HUD?: string;
+  readonly VITE_QUALITY_GOVERNOR?: string;
 }
 
 interface ImportMeta {

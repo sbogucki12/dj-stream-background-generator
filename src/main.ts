@@ -10,12 +10,14 @@ import {
 import { Playlist } from './director/Playlist';
 import { Clock } from './engine/Clock';
 import { GLContext, type GLCaps, type RecoveryKind } from './engine/GLContext';
+import { QUALITY_LEVELS, QualityGovernor } from './engine/QualityGovernor';
 import { Renderer } from './engine/Renderer';
 import { ResourceRegistry, type Resource, type ResourceCounts } from './engine/ResourceRegistry';
 import type { RenderTarget } from './engine/RenderTarget';
 import { PRESETS } from './presets';
 import { TIER_RANK, type ShaderPreset } from './presets/types';
 import { Controls } from './ui/Controls';
+import { Kiosk } from './ui/Kiosk';
 import { Overlay, showFallback } from './ui/Overlay';
 import { mulberry32, randomSeed } from './util/rng';
 
@@ -23,6 +25,10 @@ const FADE_IN_SECONDS = 0.6;
 const HUD_INTERVAL_SECONDS = 0.25;
 const RESIZE_DEBOUNCE_MS = 250;
 const FPS_WINDOW = 60;
+/** Debug mode logs a perf line this often (the HUD may be hidden behind the TV address bar). */
+const PERF_LOG_SECONDS = 30;
+/** Frames this soon after boot / recovery are not representative for the governor. */
+const GOVERNOR_WARMUP_SECONDS = 1;
 
 /** Debug API exposed as window.__dj when debug is on (inspect from the console). */
 export interface DebugApi {
@@ -34,6 +40,10 @@ export interface DebugApi {
   next(): void;
   prev(): void;
   pause(): boolean;
+  newPalette(): void;
+  governor(): Record<string, number | string | boolean>;
+  /** Force a quality level 0–3 (disables automatic changes). */
+  setQualityLevel(level: number): void;
   /** Override the self-crossfade threshold (seconds) to test it quickly. */
   setSelfCrossfadeAfter(seconds: number): void;
   loseContext(restoreAfterMs?: number | null): boolean;
@@ -62,6 +72,8 @@ class App {
   private readonly ctx: GLContext;
   private readonly overlay: Overlay;
   private readonly controls: Controls;
+  private readonly kiosk: Kiosk;
+  private readonly governor: QualityGovernor;
   private readonly pool: readonly ShaderPreset[];
   private renderer: Renderer | null = null;
   private director: Director | null = null;
@@ -70,6 +82,10 @@ class App {
   private rafId: number | null = null;
   private resizeTimer: number | null = null;
   private fadeStart = 0;
+  /** Whether each target holds a valid rendered frame (needed for freeze-outgoing). */
+  private readonly targetValid: [boolean, boolean] = [false, false];
+  private qualityApplyPending = false;
+  private perfTimer = 0;
 
   private readonly frameTimes = new Float32Array(FPS_WINDOW);
   private frameIndex = 0;
@@ -89,12 +105,16 @@ class App {
       onRecovered: (gl, caps, kind) => this.onRecovered(gl, caps, kind),
     });
     this.overlay = new Overlay(config.debug);
+    this.kiosk = new Kiosk();
+    this.governor = new QualityGovernor(config.governor);
     this.controls = new Controls(
       {
         next: () => this.director && this.director.requestNext(),
         previous: () => this.director && this.director.requestPrevious(),
         togglePause: () => this.togglePause(),
+        newPalette: () => this.director && this.director.requestReseed(),
         toggleHud: () => this.overlay.toggle(),
+        toggleFullscreen: () => this.kiosk.toggleFullscreen(),
         simulateLoss: () => this.simulateLoss(1000),
         simulateLossNoRestore: () => this.simulateLoss(null),
       },
@@ -152,7 +172,8 @@ class App {
     );
     console.info(
       `[dj] seed=${masterSeed} | presets ${this.pool.map((p) => p.id).join(', ')} | ` +
-        `cycle ${this.config.cycleSeconds}s fade ${this.config.fadeSeconds}s | first "${first.id}"`,
+        `cycle ${this.config.cycleSeconds}s fade ${this.config.fadeSeconds}s | scale ${this.config.renderScale} | ` +
+        `governor ${this.config.governor ? 'on' : 'off'} | first "${first.id}"`,
     );
     const failures = this.registry.failures();
     if (failures.length > 0) console.error(`[dj] resource failures:\n  ${failures.join('\n  ')}`);
@@ -169,6 +190,7 @@ class App {
     window.removeEventListener('resize', this.onResize, false);
     window.removeEventListener('pagehide', this.onPageHide, false);
     this.controls.dispose();
+    this.kiosk.dispose();
     this.overlay.dispose();
     this.registry.disposeAll();
     this.ctx.dispose();
@@ -209,25 +231,54 @@ class App {
       const t = this.clock.elapsed;
       director.tick(t);
 
+      let compiled = false;
       if (!this.ctx.lost) {
+        const crossfading = director.state === 'crossfade';
+
         // Compile at most one queued program per frame, never during a
         // crossfade (a compile hitch mid-fade would be visible).
-        if (director.state !== 'crossfade' && this.compileQueue.length > 0) {
+        if (!crossfading && this.compileQueue.length > 0) {
           this.registry.ensureBuilt(this.compileQueue.shift()!);
+          compiled = true;
+        }
+        // Render-scale changes reallocate targets, so apply them between fades only.
+        if (this.qualityApplyPending && !crossfading) {
+          this.qualityApplyPending = false;
+          this.applySize();
         }
 
         const f = (t - this.fadeStart) / FADE_IN_SECONDS;
         const fade = f >= 1 ? 1 : f <= 0 ? 0 : f * f * (3 - 2 * f);
         const cur = director.current;
         const front = this.target(cur.slot);
-        renderer.drawPreset(cur, front, t, 1);
+        // Freeze-outgoing (lowest quality level): during a fade, keep showing the
+        // outgoing preset's last frame instead of re-rendering it — but only if
+        // that target really holds a frame (not right after a resize/restore).
+        const freeze = crossfading && this.governor.current.freezeOutgoing && this.targetValid[cur.slot];
+        if (!freeze && renderer.drawPreset(cur, front, t, 1)) this.targetValid[cur.slot] = true;
 
         const inc = director.incoming;
         if (inc && renderer.drawPreset(inc, this.target(inc.slot), t, 1)) {
+          this.targetValid[inc.slot] = true;
           renderer.present(front, this.target(inc.slot), director.mix, fade);
         } else {
           renderer.present(front, front, 0, fade);
         }
+      }
+
+      const eligible = !this.ctx.lost && !compiled && t - this.fadeStart > GOVERNOR_WARMUP_SECONDS;
+      if (this.governor.sample(this.clock.dt, t, eligible)) this.qualityApplyPending = true;
+    }
+
+    if (this.config.debug) {
+      this.perfTimer += this.clock.dt;
+      if (this.perfTimer >= PERF_LOG_SECONDS) {
+        this.perfTimer = 0;
+        const s = this.stats();
+        console.info(
+          `[dj] perf: ${s['fps']} fps | frame EMA ${this.governor.emaMs.toFixed(1)} ms | quality L${this.governor.level} ` +
+            `x${this.effectiveScale().toFixed(2)} | target ${s['target']} | ${this.director ? this.director.current.preset.id : '-'}`,
+        );
       }
     }
 
@@ -288,8 +339,29 @@ class App {
     const h = Math.max(1, Math.min(maxDim, Math.round(window.innerHeight * dpr)));
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
-    if (this.renderer) this.renderer.resize(w, h, this.config.renderScale);
+    if (this.renderer) this.renderer.resize(w, h, this.effectiveScale());
+    // Storage may have been reallocated: neither target holds a valid frame.
+    this.targetValid[0] = false;
+    this.targetValid[1] = false;
     this.overlay.layout();
+  }
+
+  /** Configured render scale × the governor's current quality factor. */
+  private effectiveScale(): number {
+    return this.config.renderScale * this.governor.current.scaleFactor;
+  }
+
+  private governorInfo(): Record<string, number | string | boolean> {
+    const g = this.governor;
+    return {
+      enabled: g.enabled,
+      level: g.level,
+      maxLevel: QUALITY_LEVELS.length - 1,
+      scale: round(this.effectiveScale(), 3),
+      freezeOutgoing: g.current.freezeOutgoing,
+      emaMs: round(g.emaMs, 1),
+      changes: g.changes,
+    };
   }
 
   private readonly onResize = (): void => {
@@ -314,6 +386,7 @@ class App {
       current: d.current.preset.id,
       currentSlot: d.current.slot,
       currentSeed: d.current.seedInt,
+      palette: d.current.paletteName,
       next: next ? next.id : null,
       mix: round(d.mix, 3),
       fadeProgress: round(d.fadeProgress(t), 3),
@@ -371,11 +444,15 @@ class App {
     const lines = [
       `${s['fps']} fps  ${s['frameMs']} ms`,
       `director ${director}`,
-      `preset   t=${d['presetTime']}s  seed ${d['currentSeed']}  slot ${d['currentSlot'] === 0 ? 'A' : 'B'}`,
+      `preset   t=${d['presetTime']}s  palette ${d['palette']}  seed ${d['currentSeed']}  slot ${d['currentSlot'] === 0 ? 'A' : 'B'}`,
       `programs ${programs}${Number(d['compileQueue']) > 0 ? `  (queue ${d['compileQueue']})` : ''}`,
       `cycles   ${d['transitions']} transitions  ${d['selfCrossfades']} self-fades`,
       `uptime   ${formatDuration(this.clock.elapsed)}`,
-      `canvas   ${s['canvas']}  target ${s['target']} (x${this.config.renderScale})`,
+      `canvas   ${s['canvas']}  target ${s['target']} (x${this.effectiveScale().toFixed(2)})`,
+      `quality  L${this.governor.level}/${QUALITY_LEVELS.length - 1}  frame EMA ${this.governor.emaMs.toFixed(1)} ms${
+        this.governor.current.freezeOutgoing ? '  freeze-outgoing' : ''
+      }  (governor ${this.governor.enabled ? 'on' : 'off'})`,
+      `kiosk    fullscreen ${this.kiosk.isFullscreen() ? 'on' : this.kiosk.fullscreenSupported ? 'off' : 'n/a'}  wake lock ${this.kiosk.wakeLockStatus}`,
       `gl       ${caps ? `${caps.contextName} ${caps.highp ? 'highp' : 'MEDIUMP'}` : '-'}`,
       `gpu      ${caps ? caps.renderer : '-'}`,
       `gl objs  buf ${c.buffer}  prog ${c.program}  tex ${c.texture}  fbo ${c.framebuffer}`,
@@ -385,8 +462,8 @@ class App {
     if (failures.length > 0) lines.push(`ERRORS   ${failures.join(' | ')}`);
     lines.push(
       this.config.debug
-        ? 'Space/-> next  <- prev  P pause  H hud  Shift+L lose+restore  Shift+K lose (watchdog)'
-        : 'Space/-> next  <- prev  P pause  H hud',
+        ? 'Space/-> next  <- prev  P pause  C palette  F/click fullscreen  H hud  Shift+L/K context loss'
+        : 'Space/-> next  <- prev  P pause  C palette  F/click fullscreen  H hud',
     );
     return lines.join('\n');
   }
@@ -401,6 +478,11 @@ class App {
       next: () => this.director && this.director.requestNext(),
       prev: () => this.director && this.director.requestPrevious(),
       pause: () => this.togglePause(),
+      newPalette: () => this.director && this.director.requestReseed(),
+      governor: () => this.governorInfo(),
+      setQualityLevel: (level: number) => {
+        if (this.governor.force(level, this.clock.elapsed)) this.qualityApplyPending = true;
+      },
       setSelfCrossfadeAfter: (seconds: number) => {
         if (this.director) this.director.selfCrossfadeAfter = seconds;
       },

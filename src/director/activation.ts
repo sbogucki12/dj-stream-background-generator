@@ -7,6 +7,8 @@ export type Slot = 0 | 1;
 
 export interface Activation extends PresetInstance {
   readonly slot: Slot;
+  /** Palette family name (HUD only). */
+  readonly paletteName: string;
 }
 
 /**
@@ -18,14 +20,14 @@ export function createActivation(preset: ShaderPreset, master: Rng, now: number,
   const seedInt = Math.floor(master() * 4294967296) >>> 0;
   const rng = mulberry32(seedInt);
   const palette = new Float32Array(PALETTE_FLOATS);
-  generatePalette(rng, palette);
+  const paletteName = generatePalette(rng, palette);
   const keys = Object.keys(preset.params);
   const params = new Float32Array(keys.length);
   for (let i = 0; i < keys.length; i++) {
     const spec = preset.params[keys[i]!]!;
     params[i] = lerp(spec.min, spec.max, rng());
   }
-  return { preset, activatedAt: now, seedInt, seed: rng(), palette, params, slot };
+  return { preset, activatedAt: now, seedInt, seed: rng(), palette, params, slot, paletteName };
 }
 
 /**

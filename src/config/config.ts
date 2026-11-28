@@ -7,6 +7,7 @@ export interface AppConfig {
   readonly dprCap: number;
   readonly maxTier: QualityTier;
   readonly debug: boolean;
+  readonly governor: boolean;
   readonly presetId: string | null;
   readonly seed: number | null;
 }
@@ -123,6 +124,7 @@ export function loadConfig(
       maxTier: tier('medium'),
       // HUD + debug keys default on in `npm run dev`, off in production builds.
       debug: bool('debug', env.VITE_DEBUG_HUD, import.meta.env.DEV),
+      governor: bool('governor', env.VITE_QUALITY_GOVERNOR, true),
       presetId: presetRaw ? presetRaw : null,
       seed,
     },

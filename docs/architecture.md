@@ -171,7 +171,17 @@ HOLD ──(≤ 5 s of hold left, or a skip)──▶ PREWARM ──(program rea
 - `u_phase` is computed as `fract()` in float64 on the CPU — exact regardless of session length.
 
 ### Long-session safeguards
-- QualityGovernor: render scale steps `0.5 → 0.4 → 0.33` on sustained frame-time overrun (>3 s), recovers slowly with hysteresis, then enables freeze-outgoing. `VITE_RENDER_SCALE` sets the starting/maximum scale.
+- QualityGovernor (implemented in M4, `engine/QualityGovernor.ts`):
+  - **Levels:** L0 ×1.0 → L1 ×0.8 → L2 ×0.66 of `VITE_RENDER_SCALE` (0.5 → 0.4 → 0.33) → L3 = L2 + freeze-outgoing.
+  - **Downgrade:** after the frame-time EMA stays above 22 ms (≈45 fps) for 3 s.
+  - **Upgrade:** after it stays below 18 ms for 30 s.
+  - **Anti-oscillation:**
+    - Decisions are ignored for 3 s after a change.
+    - An upgrade that falls back within 60 s counts as failed. After 2 failed upgrades, the governor stays at that level for the session.
+  - **Excluded frames:** shader-compile frames, lost-context frames, and the first 1 s after boot or recovery.
+  - **Applying a level:** scale changes reallocate the targets, so they're applied only between crossfades.
+  - **Freeze-outgoing:** skips re-rendering the outgoing preset during a fade, but only if its target still holds a valid frame (it doesn't right after a resize or restore).
+  - **Toggles:** `?governor=0` / `VITE_QUALITY_GOVERNOR=false` disables it. `__dj.setQualityLevel(n)` forces a level.
 - `devicePixelRatio` capped at `VITE_DPR_CAP` (default 1).
 - Wake lock: feature-detected `navigator.wakeLock`, re-requested on `visibilitychange`. Absent on old webOS — **risk to verify on device**: if the TV screensaver triggers during a set, disable it in TV settings (documented in README).
 
@@ -185,14 +195,24 @@ HOLD ──(≤ 5 s of hold left, or a skip)──▶ PREWARM ──(program rea
 - No `ResizeObserver` dependency (Chromium 64+); use `resize` event with debounce.
 - Shipped JS: ES5 only, verified at build time (`npm run build` / `npm run verify`). TypeScript `lib` is pinned to `ES2017` + `DOM`, so newer built-ins are a type error even though core-js would polyfill many of them.
 
+## 5b. Kiosk (implemented in M4, `ui/Kiosk.ts`)
+
+- **Fullscreen** on `documentElement`, so the HUD stays visible.
+  - Uses `requestFullscreen`, falling back to `webkitRequestFullscreen`, and otherwise logs a hint.
+  - Toggles are debounced by 400 ms, because the Magic Remote's OK can fire both a click and a keydown.
+- **Wake lock:** `navigator.wakeLock.request('screen')` where supported, re-acquired on `visibilitychange`.
+- **Pointer:** auto-hides after 3 s idle via a `body.hide-cursor` class (CSS only, CSP-safe).
+- Input listeners live on `window`/`document` (the canvas can be replaced).
+
 ## 6. Controls
 
 Auto-starts on page load with zero interaction.
 
 | Action | Keyboard | Magic Remote |
 |---|---|---|
-| Toggle fullscreen | `F` | Click canvas (pointer) |
-| Skip to next preset | `Space` / `→` | OK (keyCode 13) / Right |
+| Toggle fullscreen | `F` | OK (keyCode 13) or pointer click anywhere |
+| Skip to next preset | `Space` / `→` | Right |
+| New palette (same preset, 2 s fade) | `C` | Yellow (405) |
 | Previous preset | `←` | Left |
 | Pause/resume cycling | `P` | Red (403) |
 | Toggle HUD / crop guide | `H` | Green (404) |
@@ -215,5 +235,5 @@ Precedence: defaults ← `VITE_*` (build time) ← URL params (runtime, e.g. `?c
 | M1 | Scaffold: git init, Vite + TS, legacy build, hygiene files, README, netlify.toml | `npm run build` passes; ES5 + CSP guards pass ✅ |
 | M2 | Engine: WebGL1 context, registry, clock, one test preset, loss/restore | `Shift+L` recovers with no visible glitch ✅ |
 | M3 | Director + crossfade + idle-frame compile | 2 presets cycle, no black frames ✅ |
-| M4 | 4–5 light/medium presets, palettes, controls, kiosk | Full set runs on the LG TV |
+| M4 | 4–5 light/medium presets, palettes, controls, kiosk | Full set runs on the LG TV ✅ (59 fps mid-crossfade, L0) |
 | M5 | Soak test (60 min, then 4 h) on the TV | Flat registry counts, flat heap, stable frame time |

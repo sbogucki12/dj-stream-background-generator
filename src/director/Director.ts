@@ -32,7 +32,7 @@ export const SELF_CROSSFADE_MEDIUMP = 120;
 
 const HISTORY_LIMIT = 16;
 
-type Skip = 'next' | 'prev';
+type Skip = 'next' | 'prev' | 'reseed';
 
 /** Quintic smootherstep: zero velocity and acceleration at both ends. */
 function smootherstep(x: number): number {
@@ -115,6 +115,11 @@ export class Director {
     this.request('prev');
   }
 
+  /** Same preset, new seed: new palette and params (2 s crossfade). */
+  requestReseed(): void {
+    this.request('reseed');
+  }
+
   togglePause(now: number): boolean {
     this.paused = !this.paused;
     // Resuming gives the current preset a full hold from now.
@@ -191,8 +196,9 @@ export class Director {
       return;
     }
     this.skip = kind;
-    // A pending auto candidate already is "next"; "prev" must pick from history.
-    if (kind === 'prev' && this.state === 'prewarm') {
+    // A pending auto candidate already is "next"; "prev" (history) and
+    // "reseed" (current preset) need a different candidate.
+    if (kind !== 'next' && this.state === 'prewarm') {
       this.state = 'hold';
       this.candidate = null;
     }
@@ -200,6 +206,7 @@ export class Director {
 
   private chooseCandidate(avoidId?: string): void {
     let preset: ShaderPreset | null = null;
+    if (this.skip === 'reseed') preset = this.current.preset;
     if (this.skip === 'prev') {
       while (!preset && this.history.length > 0) {
         const id = this.history.pop()!;

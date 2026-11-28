@@ -1,7 +1,7 @@
 # Project Manifest — Psychedelic DJ TV Backdrop
 
 ## Current State
-- **Phase:** M3 Director + crossfade — complete (desktop-verified; awaiting on-device check). Next: M4 presets + kiosk.
+- **Phase:** M4 presets + controls + kiosk — complete and **verified on the LG TV**. Next: deploy to Netlify, then M5 soak test.
 - **Architecture:** Approved 2026-11-27 (revision 2). See `docs/architecture.md`.
 - **Decided Stack:** Vite 8 + TypeScript (strict) + **WebGL1 / GLSL ES 1.00** fragment shaders. 100% client-side, zero-backend, offline-capable.
 - **Deployment:** Static build on Netlify (`netlify.toml`), viewed in an older LG Smart TV's built-in webOS browser.
@@ -49,9 +49,26 @@
 - Debug API added: `__dj.director()`, `next()`, `prev()`, `pause()`, `setSelfCrossfadeAfter(s)`.
 - Bundle: entry 44 kB + polyfills 97 kB (ES5, ~51 kB gzipped).
 
+## M4 Implementation Notes
+- **Five presets:** Radial Bloom (light), Liquid Mirror (light), Kaleido Mandala (medium), Neon Tunnel (light), Nebula Flow (medium).
+  - All centered or mirrored for the 9:16 crop.
+  - Motion is fully `u_phase`-periodic.
+  - No textures, fixed-count loops only.
+  - Neon Tunnel was redesigned after a review screenshot showed it too dark and sparse (now checkered walls + denser rings).
+- **Palettes:** 8 cosine families (rainbow, neon, electric, vapor, acid, ocean, sunset, toxic), plus per-activation phase jitter and a random RGB role rotation. `c` stays integer-valued (1-periodic palette).
+- **Director:** `requestReseed()` (`C`/Yellow) crossfades into the same preset with a new seed (new palette and params).
+- **QualityGovernor:** 4 levels (×1, ×0.8, ×0.66 render scale, then freeze-outgoing). Fast downgrade (EMA > 22 ms for 3 s), slow upgrade (< 18 ms for 30 s), anti-oscillation lock. Applied only between fades. On by default; `?governor=0` disables it.
+- **Kiosk:**
+  - Fullscreen on `F` / OK (13) / click, with a `webkitRequestFullscreen` fallback and a 400 ms debounce.
+  - Wake lock, feature-detected and re-acquired on visibility.
+  - Pointer auto-hide after 3 s.
+- **HUD:** moved bottom-left because the TV address bar clipped the top line. New `quality`, `kiosk` and `palette` fields. Debug mode logs `[dj] perf: …` to the console every 30 s.
+- **Steady-state GL objects with 5 presets:** `buf 1, prog 6, tex 2, fbo 2`. This is the M5 leak baseline.
+- **Bundle:** entry 55 kB + polyfills 97 kB (ES5, ~55 kB gzipped).
+
 ## Active Blockers
-- None for M4.
-- **Still needed from the TV:** the HUD's `gl` precision line, `gpu` string, and fps (steady and during a crossfade, which renders two presets) at render scale 0.5. M2 was confirmed working on the TV, but these numbers weren't recorded. They set the M4 preset complexity budget, and tell us whether the freeze-outgoing fallback is needed.
+- None for M5.
+- **TV calibration (2026-11-27, M4):** `webgl highp`, **Mali-G52**, canvas 1536×856, target 768×428 (×0.5). **59 fps (16.9 ms) even mid-crossfade**; QualityGovernor holds L0/3 (EMA 17.1 ms). All 5 presets `ok`, GL objects `1/6/2/2`, 0 losses. Fullscreen works via the remote. Wake lock reports `unsupported` (expected), so keep the TV screensaver off.
 - **Risk (verify on device in M4/M5):** old webOS lacks Screen Wake Lock; TV screensaver/auto power-off may need disabling in TV settings.
 - **Untested path:** the `mediump` fallback cannot be forced on desktop GPUs; it is first exercised on a device that lacks fragment highp.
 
@@ -61,16 +78,16 @@
 | M1 | Scaffold: git init, Vite + TS, legacy build, hygiene files, README, netlify.toml | ✅ Done 2026-11-27 |
 | M2 | Engine: WebGL1 context, ResourceRegistry, Clock, one test preset, context loss/restore | ✅ Done 2026-11-27 (desktop-verified) |
 | M3 | Director + crossfade + idle-frame program compile | ✅ Done 2026-11-27 (desktop-verified) |
-| M4 | 4–5 light/medium presets, palettes, controls, kiosk | ⏭ Next |
-| M5 | Soak test on the TV (60 min, then 4 h) | Planned |
+| M4 | 4–5 light/medium presets, palettes, controls, kiosk | ✅ Done 2026-11-27 (verified on LG TV) |
+| M5 | Soak test on the TV (60 min, then 4 h) | ⏭ Next |
 
 ## Next Steps
-1. On-device check of M3 on the LG TV (README → "What to verify (M3)"). Record precision, GPU string, and fps during hold and during a crossfade.
-2. M4:
-   - 2–3 more light/medium presets (kaleidoscope mandala, neon tunnel, fluid noise).
-   - Kiosk module: fullscreen on `F`/click, `webkitRequestFullscreen` fallback, wake lock, cursor hide.
-   - Remote OK key.
-   - QualityGovernor (render-scale steps + freeze-outgoing) if the TV fps calls for it.
+1. Push to GitHub and connect Netlify (README → "Deployment (Netlify)").
+2. M5 soak test on the TV from the Netlify URL: 60 min, then 4 h, with `?debug=1`. Track:
+   - `gl objs` (must stay `1/6/2/2`)
+   - the 30 s perf log (fps, frame EMA, quality level)
+   - the uptime counter
+   - visual quality after 4 h (no stutter from time-precision loss)
 
 ## Session Log
 - **2026-11-27:** Locked architecture to 100% procedural WebGL/GLSL shaders. Scoped out external museum APIs to guarantee offline reliability and zero copyright exposure on TikTok Live.
@@ -82,3 +99,10 @@
   - Per-frame brightness sampling over ~2,800 frames found **0 black or dim frames**, with brightness continuous across every crossfade boundary (largest change 0.2/255).
   - Exercised 9 transitions, including skip, queued skip, previous, 3 self-crossfades while paused, and a context loss mid-fade.
   - GL objects stayed at `1/3/2/2`, with no exceptions and no CSP violations.
+- **2026-11-27:** M3 committed as `b63dee9`. The user verified M3 on the LG TV (`?debug=1&cycle=6&fade=3`): smooth transitions, no black flashes, clean 9:16 framing. TV HUD: `webgl highp`, Mali-G52, 1536×856 canvas / 768×428 target, GL objects `1/3/2/2`, 0 losses. fps unreadable (HUD top clipped by the address bar).
+- **2026-11-27:** M4 complete: 3 new presets (Kaleido Mandala, Neon Tunnel, Nebula Flow), palette families, new-palette action, QualityGovernor with freeze-outgoing, Kiosk (fullscreen/wake lock/cursor), full controls, HUD moved bottom-left plus a console perf log. Verified in headless Chrome on the production bundle:
+  - All 5 presets compile and render with no errors.
+  - ~4,400 frames of cycling (`?cycle=5&fade=2&seed=42`) with 0 black frames; the largest brightness jump at a state edge was 0.38/255. This included a palette reseed, a forced L2 render-scale change, and crossfades at L3 freeze-outgoing (min brightness 56.9 vs 52.8 in hold).
+  - Governor stress test (1920×1080, scale 1.0, Nebula Flow): auto-stepped L0→L1→L2→L3, then held.
+  - GL objects `1/6/2/2`. Cursor auto-hide works. Fullscreen untestable headless (refused gracefully).
+- **2026-11-27:** M4 verified on the LG TV in fullscreen: 59 fps (16.9 ms) during a live crossfade (liquid-mirror → kaleido-mandala), governor L0/3 (EMA 17.1 ms) at ×0.5, all 5 programs ok, `1/6/2/2`, 0 losses. Fullscreen works; wake lock reported unsupported, handled gracefully.

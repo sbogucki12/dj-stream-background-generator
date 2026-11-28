@@ -2,7 +2,7 @@
 
 A 100% procedural, zero-copyright psychedelic visual backdrop for the TV behind a DJ setup on TikTok Live. Every pixel is generated at runtime by GLSL shaders. There are no images, videos, external APIs, or third-party assets.
 
-> **Status:** M3 — Two presets cycle automatically with seamless crossfades. Next/previous/pause controls work. More presets, fullscreen and kiosk mode land in M4. See [`manifest.md`](manifest.md) for live project state and [`docs/architecture.md`](docs/architecture.md) for the approved design.
+> **Status:** M4 — Five presets cycle with seamless crossfades, and adaptive quality is active. Full keyboard and Magic Remote controls work, along with fullscreen, wake lock and cursor hiding. Next: M5 soak test on the TV. See [`manifest.md`](manifest.md) for live project state and [`docs/architecture.md`](docs/architecture.md) for the approved design.
 
 ## Goals
 
@@ -38,40 +38,35 @@ Useful URL parameters:
 - `?cycle=6&fade=3` (fast cycling for testing)
 - `?seed=1234` (reproduces the whole sequence of presets, palettes and params)
 - `?scale=0.75`
-- `?preset=liquid-mirror` (the first preset to show)
+- `?preset=kaleido-mandala` (the first preset to show)
+- `?governor=0` (disables adaptive quality)
 
-### What to verify (M3)
+### What to verify (M4)
 
-Open http://localhost:4173/?debug=1&cycle=6&fade=3 after `npm run build && npm run preview`. In dev, open http://localhost:5173/?cycle=6&fade=3. The short cycle makes transitions come every ~9 s instead of every ~51 s.
+**On the TV:** open `http://<your-pc-ip>:4173/?debug=1&cycle=8&fade=3` from your `npm run preview` session, or the Netlify URL.
+**On desktop:** open http://localhost:4173/?debug=1&cycle=8&fade=3, or http://localhost:5173/?cycle=8&fade=3 for dev.
 
-1. **Automatic cycling.** Watch the `director` line in the HUD (top-left; `H` or the remote's Green button toggles it). It goes:
-   - `HOLD … next in Ns`
-   - then `PREWARM … -> <next>` about 5 s before the switch
-   - then `CROSSFADE 0→100% <current> -> <next>`
-   - then `HOLD` again
-
-   Radial Bloom and Liquid Mirror alternate. The blend should ease in and out smoothly, with **no black or dark flash at any point** and no jump at the start or end of a fade.
-2. **HUD counters:**
-   - `programs radial-bloom ok  liquid-mirror ok`. The second program compiles in the background during the first hold.
-   - `cycles` counts up by one per transition.
-   - `gl objs buf 1 prog 3 tex 2 fbo 2`. **These numbers must never change.**
-3. **Next** (`Space` or `→`). The scene switches with a short 2 s crossfade. Pressing it again mid-fade doesn't cut the fade short; the extra skip runs right after the fade finishes.
-4. **Previous** (`←`). Crossfades back to the preset that played before.
-5. **Pause** (`P` or the Red button). The HUD shows `PAUSED` and no automatic transitions happen. Press again to resume with a full hold.
-6. **Self-crossfade.** While paused, run `__dj.setSelfCrossfadeAfter(5)` in the console. Every ~5 s the same preset crossfades into a fresh copy of itself (`self-fades` counts up). That's the long-session `u_time` reset; normally it happens after 30 min. Restore it with `__dj.setSelfCrossfadeAfter(1800)`.
-7. **Context loss mid-fade.** Press `→`, then quickly `Shift+L`. The screen recovers in about 1 s and the fade is still progressing (or has finished). It doesn't restart.
-8. **Console on load:**
-   - `[dj] webgl ready | fragment highp | …`
-   - `[dj] seed=… | presets radial-bloom, liquid-mirror | cycle 6s fade 3s | first "…"`
-   - No errors, and no CSP messages in preview.
-9. **The M2 checks still apply:**
-   - `Shift+K`: the watchdog replaces the canvas after about 3 s.
-   - Resizing keeps the image centered.
-   - The 9:16 guide frames the focal point.
-10. **Console API** (debug mode only):
-    - `__dj.director()`: state, current/next preset, mix, hold remaining, counters.
-    - `__dj.next()`, `__dj.prev()`, `__dj.pause()`.
-    - `__dj.counts()`, `__dj.stats()`, `__dj.caps()`, `__dj.loseContext(ms | null)`.
+1. **All five presets cycle.** Watch for Radial Bloom, Liquid Mirror, Kaleido Mandala, Neon Tunnel and Nebula Flow, in a shuffled order with no back-to-back repeats.
+   - The HUD `programs` line shows all five as `ok` within a few seconds of load.
+   - Every crossfade is smooth, with no dark flash.
+   - Each preset is centered inside the dashed 9:16 guide.
+2. **HUD** (now bottom-left, clear of the TV address bar):
+   - `fps` is on the first line.
+   - `gl objs buf 1 prog 6 tex 2 fbo 2`. **These numbers must never change.**
+   - `quality L0/3 … (governor on)` stays at **L0** if the TV keeps up. If it drops, it reads `L1`/`L2` with a lower `target` size, or `L3 freeze-outgoing`.
+3. **Perf log:** in debug mode the console prints a line every 30 s:
+   `[dj] perf: <fps> fps | frame EMA <ms> ms | quality L<n> x<scale> | target … | <preset>`.
+   Level changes are logged as `[dj] quality L0 -> L1 …`.
+4. **New palette** (`C` or the Yellow button). The current preset crossfades (2 s) into the same preset with a new colour palette and params. The HUD `palette` shows the family name (rainbow, neon, electric, vapor, acid, ocean, sunset, toxic).
+5. **Fullscreen.** Press `F`, the remote's OK button, or click / point-and-click anywhere. The page goes fullscreen and the HUD `kiosk` line shows `fullscreen on`. Toggle again to exit.
+   - On the TV, if the HUD shows `fullscreen n/a` or nothing happens, the browser lacks the Fullscreen API. Use the webOS browser's own full-screen view instead.
+6. **Cursor:** the mouse/Magic Remote pointer hides after 3 s without movement.
+7. **Wake lock:** the HUD `kiosk` line shows `wake lock active` where supported, or `unsupported` (expected on older webOS; disable the TV screensaver instead).
+8. **Governor test** (optional, from the console): `__dj.setQualityLevel(3)` forces the lowest level. The render size drops to 0.33×, and during crossfades the outgoing preset freezes. There must still be no dark flash. `__dj.setQualityLevel(0)` restores it, but this also turns automatic adaptation off until reload.
+9. **Earlier checks still apply:**
+   - next/previous, pause, self-crossfade (`__dj.setSelfCrossfadeAfter(5)` while paused)
+   - `Shift+L` / `Shift+K` context-loss recovery
+   - resize
 
 Without `?debug=1` in production, the HUD is hidden, the debug keys do nothing, and `window.__dj` doesn't exist.
 
@@ -86,6 +81,7 @@ Copy `.env.example` to `.env` to change build-time defaults. URL parameters over
 | `VITE_RENDER_SCALE` | `0.5` | Offscreen render scale (fraction of screen) |
 | `VITE_DPR_CAP` | `1` | `devicePixelRatio` cap |
 | `VITE_MAX_TIER` | `medium` | Highest preset tier: `light` \| `medium` \| `heavy` |
+| `VITE_QUALITY_GOVERNOR` | `true` | Adaptive quality: lowers render scale, then freezes the outgoing preset during fades, if the device drops below ~45 fps (URL: `?governor=0`) |
 | `VITE_DEBUG_HUD` | `false` | FPS, preset name, GL resource counts, 9:16 crop guide |
 
 > Every `VITE_*` value is embedded in the public bundle. Never put secrets in `.env`. The app needs none.
@@ -94,15 +90,16 @@ Copy `.env.example` to `.env` to change build-time defaults. URL parameters over
 
 | Action | Keyboard | LG Magic Remote |
 |---|---|---|
-| Toggle fullscreen | `F` | Click the screen |
+| Toggle fullscreen | `F` / click | OK, or point and click |
 | Next preset | `Space` / `→` | Right |
 | Previous preset | `←` | Left |
+| New palette for the current preset | `C` | Yellow |
 | Pause / resume cycling | `P` | Red |
 | Toggle HUD / crop guide | `H` | Green |
 | Context-loss test (debug only) | `Shift+L` | Blue |
 | Context loss without restore, which tests the watchdog (debug only) | `Shift+K` | — |
 
-Everything except fullscreen is wired up as of M3. Fullscreen (`F` / click) and the remote's OK button land in M4.
+The pointer auto-hides after 3 s. A screen wake lock is requested where the browser supports it.
 
 ## Deployment (Netlify)
 
@@ -132,12 +129,28 @@ public/                     static stylesheet + favicon (kept out of JS for CSP)
 src/main.ts                 bootstrap, frame loop, HUD text, debug API
 src/config/config.ts        defaults ← VITE_* ← URL params
 src/engine/                 WebGL1: GLContext, ResourceRegistry, ShaderCompiler,
-                            RenderTarget, Renderer, Clock, glsl/
+                            RenderTarget, Renderer, Clock, QualityGovernor, glsl/
 src/director/               Director state machine, Playlist, activations, palettes
-src/presets/                ShaderPreset types, GLSL prelude, presets
-src/ui/                     Overlay (HUD + 9:16 guide), Controls
+src/presets/                ShaderPreset types, GLSL prelude, 5 presets
+src/ui/                     Overlay (HUD + 9:16 guide), Controls, Kiosk
 src/util/rng.ts             seeded PRNG
 ```
+
+## Presets
+
+| Preset | Tier | Look |
+|---|---|---|
+| Radial Bloom | light | Centered petals and travelling rings |
+| Liquid Mirror | light | Mirrored sine domain-warp plasma with liquid ridges |
+| Kaleido Mandala | medium | Polar kaleidoscope with iterated folds and outward-travelling rings |
+| Neon Tunnel | light | Checkered tunnel walls rushing toward the viewer, with neon edges |
+| Nebula Flow | medium | Mirrored domain-warped value-noise clouds with bright filaments |
+
+Each activation gets a random palette from 8 cosine-palette families and randomized params.
+
+The presets are tuned for a Mali-G52 at render scale 0.5:
+- Fixed-count loops, no textures, and at most ~30 hash evaluations per pixel.
+- All motion is periodic in `u_phase`, so it loops seamlessly for any session length.
 
 ## Copyright policy
 
