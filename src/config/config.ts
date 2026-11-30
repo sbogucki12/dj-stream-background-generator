@@ -19,15 +19,33 @@ export interface LoadedConfig {
 
 const TIERS: readonly QualityTier[] = ['light', 'medium', 'heavy'];
 
+/** Query pairs beyond this are ignored (the app reads fewer than ten keys). */
+const MAX_QUERY_PAIRS = 32;
+/** Raw values echoed into warnings are truncated to this many characters. */
+const MAX_ECHO_LENGTH = 64;
+/** Preset ids are kebab-case; anything else cannot match and is rejected early. */
+const PRESET_ID_PATTERN = /^[a-z0-9-]{1,64}$/;
+/** Plain decimals only: rejects hex (`0x10`), binary, `Infinity` and empty strings that Number() accepts. */
+const DECIMAL_PATTERN = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
+/** Shortens an untrusted value before it is echoed into a log line. */
+function echo(value: string): string {
+  return value.length > MAX_ECHO_LENGTH ? `${value.slice(0, MAX_ECHO_LENGTH)}…` : value;
+}
+
 /**
  * Parses a query string without URLSearchParams (missing before Chromium 49,
- * and old webOS browsers are older than that).
+ * and old webOS browsers are older than that). The result has no prototype, so
+ * keys such as `__proto__` or `constructor` are plain data, never inherited
+ * members or prototype setters.
  */
 function parseQuery(search: string): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, string>;
   const q = search.charAt(0) === '?' ? search.slice(1) : search;
   if (!q) return out;
-  for (const pair of q.split('&')) {
+  const pairs = q.split('&');
+  if (pairs.length > MAX_QUERY_PAIRS) pairs.length = MAX_QUERY_PAIRS;
+  for (const pair of pairs) {
     if (!pair) continue;
     const eq = pair.indexOf('=');
     const rawKey = eq < 0 ? pair : pair.slice(0, eq);
@@ -69,9 +87,10 @@ export function loadConfig(
   ): number => {
     const got = pick(param, envValue);
     if (!got) return fallback;
-    const v = Number(got[1]);
-    if (got[1].trim() === '' || !isFinite(v) || v < min || v > max) {
-      warnings.push(`${got[0]}="${got[1]}" ignored (expected ${min}–${max})`);
+    const raw = got[1].trim();
+    const v = Number(raw);
+    if (!DECIMAL_PATTERN.test(raw) || !isFinite(v) || v < min || v > max) {
+      warnings.push(`${got[0]}="${echo(got[1])}" ignored (expected ${min}–${max})`);
       return fallback;
     }
     return v;
@@ -83,7 +102,7 @@ export function loadConfig(
     const v = got[1].trim().toLowerCase();
     if (v === '' || v === '1' || v === 'true' || v === 'yes' || v === 'on') return true;
     if (v === '0' || v === 'false' || v === 'no' || v === 'off') return false;
-    warnings.push(`${got[0]}="${got[1]}" ignored (expected true/false)`);
+    warnings.push(`${got[0]}="${echo(got[1])}" ignored (expected true/false)`);
     return fallback;
   };
 
@@ -92,7 +111,7 @@ export function loadConfig(
     if (!got) return fallback;
     const match = TIERS.filter((t) => t === got[1].trim().toLowerCase())[0];
     if (!match) {
-      warnings.push(`${got[0]}="${got[1]}" ignored (expected ${TIERS.join('|')})`);
+      warnings.push(`${got[0]}="${echo(got[1])}" ignored (expected ${TIERS.join('|')})`);
       return fallback;
     }
     return match;
@@ -108,12 +127,18 @@ export function loadConfig(
   const seedRaw = query['seed'];
   let seed: number | null = null;
   if (seedRaw !== undefined) {
-    const v = Number(seedRaw);
+    const v = /^\d{1,10}$/.test(seedRaw) ? Number(seedRaw) : NaN;
     if (isFinite(v) && v >= 0 && v <= 4294967295 && Math.floor(v) === v) seed = v;
-    else warnings.push(`?seed="${seedRaw}" ignored (expected integer 0–4294967295)`);
+    else warnings.push(`?seed="${echo(seedRaw)}" ignored (expected integer 0–4294967295)`);
   }
 
+  let presetId: string | null = null;
   const presetRaw = query['preset'];
+  if (presetRaw) {
+    const id = presetRaw.trim().toLowerCase();
+    if (PRESET_ID_PATTERN.test(id)) presetId = id;
+    else warnings.push(`?preset="${echo(presetRaw)}" ignored (expected a kebab-case preset id)`);
+  }
 
   return {
     config: {
@@ -125,7 +150,7 @@ export function loadConfig(
       // HUD + debug keys default on in `npm run dev`, off in production builds.
       debug: bool('debug', env.VITE_DEBUG_HUD, import.meta.env.DEV),
       governor: bool('governor', env.VITE_QUALITY_GOVERNOR, true),
-      presetId: presetRaw ? presetRaw : null,
+      presetId,
       seed,
     },
     warnings,

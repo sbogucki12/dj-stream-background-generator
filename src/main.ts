@@ -484,7 +484,12 @@ class App {
         if (this.governor.force(level, this.clock.elapsed)) this.qualityApplyPending = true;
       },
       setSelfCrossfadeAfter: (seconds: number) => {
-        if (this.director) this.director.selfCrossfadeAfter = seconds;
+        // Below ~1 s (or NaN/Infinity) the Director would self-fade back to back or never.
+        if (!this.director || typeof seconds !== 'number' || !isFinite(seconds) || seconds < 1) {
+          console.warn('[dj] setSelfCrossfadeAfter expects a finite number of seconds >= 1');
+          return;
+        }
+        this.director.selfCrossfadeAfter = seconds;
       },
       loseContext: (restoreAfterMs: number | null = 1000) => this.simulateLoss(restoreAfterMs),
     };

@@ -32,6 +32,9 @@ export class Kiosk {
   private cursorTimer: number | null = null;
   private wakeLock: WakeLockSentinelLike | null = null;
   private wakeLockState: 'unsupported' | 'idle' | 'active' | 'error' = 'unsupported';
+  /** A request is in flight; prevents a second concurrent request on a quick visibility flip. */
+  private wakeLockPending = false;
+  private disposed = false;
 
   constructor() {
     document.addEventListener('mousemove', this.onPointerActivity, false);
@@ -72,6 +75,7 @@ export class Kiosk {
   }
 
   dispose(): void {
+    this.disposed = true;
     document.removeEventListener('mousemove', this.onPointerActivity, false);
     document.removeEventListener('mousedown', this.onPointerActivity, false);
     document.removeEventListener('visibilitychange', this.onVisibility, false);
@@ -107,10 +111,27 @@ export class Kiosk {
 
   private requestWakeLock(): void {
     const wl = (navigator as WakeLockNavigator).wakeLock;
-    if (!wl || document.visibilityState !== 'visible') return;
+    if (!wl || this.disposed || this.wakeLockPending || document.visibilityState !== 'visible') return;
     if (this.wakeLock && !this.wakeLock.released) return;
-    wl.request('screen').then(
+    this.wakeLockPending = true;
+    let request: Promise<WakeLockSentinelLike>;
+    try {
+      request = wl.request('screen');
+    } catch (err) {
+      // Some implementations throw synchronously instead of rejecting.
+      this.wakeLockPending = false;
+      this.wakeLockState = 'error';
+      console.info('[dj] wake lock not granted', err);
+      return;
+    }
+    request.then(
       (sentinel) => {
+        this.wakeLockPending = false;
+        if (this.disposed) {
+          // The app was torn down while the request was in flight.
+          sentinel.release().catch(() => undefined);
+          return;
+        }
         this.wakeLock = sentinel;
         this.wakeLockState = 'active';
         sentinel.addEventListener('release', () => {
@@ -118,6 +139,7 @@ export class Kiosk {
         });
       },
       (err: unknown) => {
+        this.wakeLockPending = false;
         this.wakeLockState = 'error';
         console.info('[dj] wake lock not granted', err);
       },
