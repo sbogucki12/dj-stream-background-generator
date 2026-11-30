@@ -1,9 +1,17 @@
 {
-  "name": "dj_stream_background",
+  "name": "dj-stream-background-generator",
   "version": "0.1.0",
   "private": true,
-  "description": "100% procedural WebGL1/GLSL psychedelic backdrop for a DJ livestream TV.",
+  "description": "100% procedural WebGL1/GLSL psychedelic backdrop for a DJ livestream TV. Rendered on the TV GPU; offline-capable; zero copyrighted media.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sbogucki12/dj-stream-background-generator.git"
+  },
+  "homepage": "https://github.com/sbogucki12/dj-stream-background-generator#readme",
+  "bugs": {
+    "url": "https://github.com/sbogucki12/dj-stream-background-generator/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=20.19"

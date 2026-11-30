@@ -1,4 +1,4 @@
-# Architecture — dj_stream_background
+# Architecture — DJ Stream Background Generator
 
 Status: **Approved** (2026-11-27), revision 2 — retargeted to LG webOS TV browser.
 
@@ -20,10 +20,11 @@ Status: **Approved** (2026-11-27), revision 2 — retargeted to LG webOS TV brow
 ## 1. Directory structure & module boundaries
 
 ```
-dj_stream_background/
+dj-stream-background-generator/
 ├─ index.html                  # single <canvas>, no external assets
-├─ vite.config.ts              # base './', es2017 target, plugin-legacy
+├─ vite.config.ts              # base "./", plugin-legacy (ES5-only bundle), terser
 ├─ netlify.toml                # build cmd, publish dir, security + cache headers
+├─ scripts/                    # post-build guards: legacy-es5.mjs, verify-csp.mjs
 ├─ tsconfig.json               # strict
 ├─ .gitignore  .env.example  README.md  manifest.md  LICENSE
 ├─ docs/architecture.md        # this file
@@ -51,7 +52,7 @@ dj_stream_background/
    │  ├─ Controls.ts           # keyboard + Magic Remote (keyCode-based) + click
    │  ├─ Overlay.ts            # HUD: FPS, preset, registry counts, 9:16 crop guide
    │  └─ Kiosk.ts              # feature-detected fullscreen, wake lock, cursor hide
-   └─ util/{rng.ts, math.ts}
+   └─ util/rng.ts              # mulberry32 seeded PRNG
 ```
 
 Boundary rule: `director/` emits intents and never touches GL; `engine/` executes and never decides timing; `presets/` are pure data + GLSL. GLSL is imported with Vite's `?raw` suffix.
@@ -224,6 +225,22 @@ Fullscreen requires a user gesture, so it can only be toggled by a click/keypres
 
 Precedence: defaults ← `VITE_*` (build time) ← URL params (runtime, e.g. `?cycle=30&preset=neon-tunnel&debug=1`). All `VITE_*` values are embedded in the public bundle — never put secrets there; the app requires none.
 
+### Input validation (hardened 2026-11-30)
+
+URL params are untrusted input. `config/config.ts` treats them as such:
+
+| Concern | Rule |
+|---|---|
+| Prototype pollution | The query is parsed into an `Object.create(null)` map, so `__proto__` and `constructor` are inert keys. The app only ever reads fixed keys. |
+| Oversized query (DoS) | Only the first 32 `&`-pairs are parsed. Values echoed into warnings are truncated to 64 characters. A malformed `%` escape skips just that pair. |
+| Numbers | Must match a plain-decimal pattern, so hex, `Infinity` and empty values are rejected. Each must also be finite and inside its range: `cycle` 5–3600, `fade` 0.5–60, `scale` 0.1–1, `dpr` 0.5–3. `fade ≥ cycle` is replaced by `cycle / 2`. |
+| `seed` | Must be 1–10 digits and at most 2³²−1. |
+| `preset` | Lower-cased, then must match `/^[a-z0-9-]{1,64}$/`. An unknown id falls back to a random preset. |
+| Booleans / tier | Checked against a fixed allow-list. |
+| Output sinks | Config values reach only `console.*` and `textContent`. There are no `innerHTML` or `eval` sinks anywhere in `src/`. |
+
+Every rejection is a `[dj] config:` console warning, never a crash. The debug API (`?debug=1` only) also validates its inputs: `setQualityLevel` is clamped to 0–3, and `setSelfCrossfadeAfter` requires a finite value of at least 1 s.
+
 ## 8. Deployment (Netlify)
 
 `netlify.toml`: `npm run build`, publish `dist`, pinned Node version, SPA fallback redirect, immutable caching for `/assets/*`, `no-cache` for `index.html`, and security headers (CSP `default-src 'none'`, `script-src 'self'` + the sha256 of plugin-legacy's single inline loader, with `'unsafe-inline'` as a CSP1 fallback that hash-aware browsers ignore; `scripts/verify-csp.mjs` fails the build if the hash drifts; `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy` denying camera/microphone/geolocation).
@@ -237,3 +254,85 @@ Precedence: defaults ← `VITE_*` (build time) ← URL params (runtime, e.g. `?c
 | M3 | Director + crossfade + idle-frame compile | 2 presets cycle, no black frames ✅ |
 | M4 | 4–5 light/medium presets, palettes, controls, kiosk | Full set runs on the LG TV ✅ (59 fps mid-crossfade, L0) |
 | M5 | Soak test (60 min, then 4 h) on the TV | Flat registry counts, flat heap, stable frame time |
+
+## 10. Extending the project (continuity guide)
+
+Read this section first in any new session. Before you change anything, run `npm run build` and check that the four guards pass: `tsc`, the Vite build, `legacy-es5`, and `verify-csp`.
+
+### 10.1 Adding a shader preset
+
+1. **Scaffold:** create `src/presets/<camelId>/frag.glsl` and `preset.ts`. Copy `radialBloom/` as the template.
+   - `id` is kebab-case, and must match `/^[a-z0-9-]{1,64}$/` because `?preset=` validates against it.
+   - `params` keys become `uniform float u_p_<key>`. Each activation picks a random value in `[min, max]`.
+2. **Write GLSL ES 1.00 only:**
+   - Use `gl_FragColor` and `texture2D`, and keep loop bounds constant.
+   - Use `centeredUV()`, `palette()`, `osc01()`, `TAU`, `u_phase`, `u_seed` and `u_intensity` from `_prelude.glsl`. Don't declare a precision block or prelude uniforms yourself.
+   - Follow the §2 authoring rules. Periodic motion uses `u_phase` only. `u_time` is for slow drift only. Keep the focal point centered or symmetric so it survives the 9:16 crop.
+3. **Register** it in the `PRESETS` array in `src/presets/index.ts`.
+4. **Budget:** `light` means a few trig ops per pixel. `medium` means fixed-count loops and ≤ ~30 hash evaluations per pixel. Use no textures. `heavy` presets are excluded by default (`VITE_MAX_TIER=medium`).
+5. **Verify:**
+   - Run `npm run dev` and open `?preset=<id>&cycle=8&fade=3`. The HUD should show `<id> ok`.
+   - Run `npm run build` and confirm all guards are green.
+   - On the TV, check the HUD `fps` and `quality` lines. The governor should stay at L0.
+6. **Expect the GL object baseline to change:** the program count rises by one, giving `buf 1, prog 7, tex 2, fbo 2`. Update the README and `manifest.md`.
+
+### 10.2 M5 soak test protocol (60 min, then 4 h)
+
+**Setup:**
+- Open `https://<site>.netlify.app/?debug=1` on the TV. Use default cycle and fade unless you're stress-testing.
+- Turn off the TV screensaver and auto power-off, because the wake lock is unsupported on webOS.
+- Enter fullscreen with OK.
+
+**Record at T+0, 15 min, 30 min, 60 min (then hourly to 4 h):**
+
+| Field | Source | Pass criterion |
+|---|---|---|
+| `gl objs` | HUD | Exactly `buf 1 prog 6 tex 2 fbo 2` (+1 prog per added preset) at every reading |
+| `fps` / frame EMA | HUD / `[dj] perf:` console line every 30 s | No downward trend. EMA within ±2 ms of the T+0 value. |
+| `quality` | HUD | Holds L0, or settles once and doesn't oscillate (`changes` stays small) |
+| `cycles` | HUD | Grows steadily (≈ 1 transition per `cycle + fade` s). Self-fades appear after 1800 s of preset-local time only when paused. |
+| `context` | HUD | `losses 0` expected. If a loss occurs, recovery must complete and counts must return to baseline. |
+| `uptime` | HUD | Matches wall-clock time, with no stalls |
+| Visual | Eyes / phone camera | No stutter, banding or "stepping" motion at 4 h. Crossfades show no black flash. |
+
+**Optional heap check:** run the same URL in desktop Chrome for 4 h and take heap snapshots in DevTools at 0, 1 and 4 h. The JS heap should be flat, because the frame loop allocates nothing.
+
+**Record results** in `manifest.md`: add a row to the Session Log and mark M5 done in the Milestones table.
+
+### 10.3 Optional Service Worker for true offline-first
+
+The app keeps running offline once it's loaded. A reload while offline, however, fails without a Service Worker. Adding one is optional and should stay low-risk.
+
+**Compatibility:**
+- Feature-detect with `'serviceWorker' in navigator`. Chromium 38–39 webOS builds lack it, so it must be a pure progressive enhancement.
+- Register **from the bundle** (`main.ts`), never with an inline script. A new inline script would change the CSP hash and fail `verify-csp`.
+- Only register on HTTPS (Netlify) or localhost.
+
+**Precache list:**
+- Generate it at build time, for example with a `scripts/sw-manifest.mjs` step after `legacy-es5.mjs`. It should list `index.html`, `style.css`, `favicon.svg` and every `dist/assets/*-legacy-*.js`.
+- Asset names are content-hashed, so use cache-first for `/assets/*` and network-first, falling back to cache, for `index.html`.
+
+**CSP and headers:**
+- `worker-src` falls back to `script-src 'self'`, so `/sw.js` is allowed as-is. If you add an explicit directive, make it `worker-src 'self'`.
+- Add a `[[headers]] for = "/sw.js"` block with `Cache-Control = "no-cache"`, so updates propagate.
+- Keep the SPA redirect from serving `index.html` for `/sw.js`. It won't, because Netlify serves existing files before applying redirects.
+
+**Code rules:**
+- `sw.js` must be ES5 (old Chromium). Either write it by hand in ES5 or run it through `legacy-es5.mjs`.
+- Add it to the ES5 check.
+
+**Updates:**
+- Bump a `CACHE_VERSION` derived from the build hash.
+- Delete old caches in `activate`.
+- Do not call `skipWaiting()` mid-set. A new version should take over on the next manual reload, never while streaming.
+
+**Verify:**
+- In DevTools, go to Application → Service Workers, set the network Offline, and reload. The app should boot.
+- On the TV, load once, disconnect Wi-Fi, then reload.
+
+### 10.4 Other extension points
+
+- **New palette family:** add an entry to `PALETTE_FAMILIES` in `director/palettes.ts`. Keep `c` integer-valued so the palette stays 1-periodic.
+- **New control:** add a `keyCode` to `KEY` and a handler in `ui/Controls.ts`. Use `keyCode`, not `key`, because old Chromium lacks it. Document it in the README and §6.
+- **New URL param:** add it in `config/config.ts`, using `num`, `bool` or an allow-list. Never pass a raw query value into the DOM or GLSL source. Document it in the README and §7.
+- **Header or CSP change:** edit `netlify.toml`. `npm run preview` serves the same headers, so test there. If plugin-legacy's inline loader changes, update the pinned hash, which `verify-csp` reports.

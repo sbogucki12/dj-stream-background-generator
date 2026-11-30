@@ -1,4 +1,4 @@
-# Netlify deployment for dj_stream_background (static, zero-backend).
+# Netlify deployment for dj-stream-background-generator (static, zero-backend).
 
 [build]
   command = "npm run build"

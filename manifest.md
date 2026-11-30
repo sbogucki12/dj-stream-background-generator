@@ -1,7 +1,8 @@
-# Project Manifest — Psychedelic DJ TV Backdrop
+# Project Manifest — DJ Stream Background Generator
 
 ## Current State
-- **Phase:** M4 presets + controls + kiosk — complete and **verified on the LG TV**. Next: deploy to Netlify, then M5 soak test.
+- **Phase:** M4 complete and **verified on the LG TV**. Pre-launch hardening pass done (2026-11-30). Next: push to GitHub, deploy to Netlify, then the M5 soak test.
+- **Repository:** `https://github.com/sbogucki12/dj-stream-background-generator` (remote `origin`). The npm package name is `dj-stream-background-generator`; the local folder may still be called `dj_stream_background`.
 - **Architecture:** Approved 2026-11-27 (revision 2). See `docs/architecture.md`.
 - **Decided Stack:** Vite 8 + TypeScript (strict) + **WebGL1 / GLSL ES 1.00** fragment shaders. 100% client-side, zero-backend, offline-capable.
 - **Deployment:** Static build on Netlify (`netlify.toml`), viewed in an older LG Smart TV's built-in webOS browser.
@@ -66,6 +67,22 @@
 - **Steady-state GL objects with 5 presets:** `buf 1, prog 6, tex 2, fbo 2`. This is the M5 leak baseline.
 - **Bundle:** entry 55 kB + polyfills 97 kB (ES5, ~55 kB gzipped).
 
+## Pre-launch Hardening (2026-11-30)
+- **`npm audit`:** 0 vulnerabilities, both prod and dev. There are no runtime dependencies; all devDependencies are build-time only.
+- **Config hardening (`src/config/config.ts`):**
+  - The query is parsed into a prototype-less map, capped at 32 pairs.
+  - Numbers must be plain decimals and in range; hex, `Infinity` and empty values are now rejected.
+  - `seed` must be digits only.
+  - `preset` is lower-cased and must match `/^[a-z0-9-]{1,64}$/`.
+  - Echoed values are truncated to 64 characters.
+  - Tested with prototype-pollution keys, a 400 kB query, an XSS payload in `?preset`, out-of-range values, hex and malformed escapes. All were rejected or clamped; `Object.prototype` stayed untouched.
+- **Kiosk:** the wake-lock request is guarded against concurrent requests. It catches a synchronous throw, and releases a lock granted after `dispose()`.
+- **Debug API:** `setSelfCrossfadeAfter` rejects NaN, Infinity and values under 1 s.
+- **Sink audit:** there are no `innerHTML`, `insertAdjacentHTML`, `document.write`, `eval` or `new Function` calls in `src/`. HUD text uses `textContent`. Every Fullscreen and Wake Lock promise has a rejection handler. Every timer is cleared on dispose, and the only growing array (Director history) is capped at 16.
+- **Unused exports:** 21 exported constants and types are referenced only inside their own module, for example `PREWARM_LEAD_SECONDS` and `KEY`. They were kept on purpose as documented tunables; there is no dead code. `noUnusedLocals` and `noUnusedParameters` are on.
+- **Build:** `npm run build` passes `tsc` (strict, both projects), `legacy-es5` and `verify-csp` (the CSP hash is unchanged). Headless Chrome boots the production bundle under the Netlify CSP with no errors.
+- **Not possible:** a `file://` launch of `dist/index.html` is unsupported, because the `crossorigin` module loader is blocked. For offline use, serve the build over the LAN with `npm run preview`. See the architecture doc §10.3 for the Service Worker plan.
+
 ## Active Blockers
 - None for M5.
 - **TV calibration (2026-11-27, M4):** `webgl highp`, **Mali-G52**, canvas 1536×856, target 768×428 (×0.5). **59 fps (16.9 ms) even mid-crossfade**; QualityGovernor holds L0/3 (EMA 17.1 ms). All 5 presets `ok`, GL objects `1/6/2/2`, 0 losses. Fullscreen works via the remote. Wake lock reports `unsupported` (expected), so keep the TV screensaver off.
@@ -82,12 +99,15 @@
 | M5 | Soak test on the TV (60 min, then 4 h) | ⏭ Next |
 
 ## Next Steps
-1. Push to GitHub and connect Netlify (README → "Deployment (Netlify)").
+1. `git push -u origin main`, then connect Netlify (README → "Deployment (Netlify)").
 2. M5 soak test on the TV from the Netlify URL: 60 min, then 4 h, with `?debug=1`. Track:
    - `gl objs` (must stay `1/6/2/2`)
    - the 30 s perf log (fps, frame EMA, quality level)
    - the uptime counter
    - visual quality after 4 h (no stutter from time-precision loss)
+   - Full protocol and pass criteria: `docs/architecture.md` §10.2.
+3. Optional: add a Service Worker for offline reloads (`docs/architecture.md` §10.3).
+4. Optional: add more presets (`docs/architecture.md` §10.1).
 
 ## Session Log
 - **2026-11-27:** Locked architecture to 100% procedural WebGL/GLSL shaders. Scoped out external museum APIs to guarantee offline reliability and zero copyright exposure on TikTok Live.
@@ -106,3 +126,11 @@
   - Governor stress test (1920×1080, scale 1.0, Nebula Flow): auto-stepped L0→L1→L2→L3, then held.
   - GL objects `1/6/2/2`. Cursor auto-hide works. Fullscreen untestable headless (refused gracefully).
 - **2026-11-27:** M4 verified on the LG TV in fullscreen: 59 fps (16.9 ms) during a live crossfade (liquid-mirror → kaleido-mandala), governor L0/3 (EMA 17.1 ms) at ×0.5, all 5 programs ok, `1/6/2/2`, 0 losses. Fullscreen works; wake lock reported unsupported, handled gracefully.
+- **2026-11-30:** Pre-launch hardening and documentation pass:
+  - README rewritten to lead with the core value (TV-GPU rendering, offline after load, zero copyrighted media).
+  - Config input validation hardened and wake-lock race fixed (see "Pre-launch Hardening").
+  - `npm audit` clean.
+  - Package renamed to `dj-stream-background-generator`, with `repository`, `homepage` and `bugs` fields added.
+  - `docs/architecture.md` §7 (validation table) and §10 (extension guide: presets, M5 soak protocol, Service Worker plan) added.
+  - Remote `origin` set to the GitHub repo.
+  - Not yet pushed.

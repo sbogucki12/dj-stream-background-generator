@@ -1,8 +1,35 @@
-# dj_stream_background
+# DJ Stream Background Generator
 
-A 100% procedural, zero-copyright psychedelic visual backdrop for the TV behind a DJ setup on TikTok Live. Every pixel is generated at runtime by GLSL shaders. There are no images, videos, external APIs, or third-party assets.
+A psychedelic visual backdrop for the TV behind a DJ booth on TikTok Live. The TV draws every frame itself, live, from math. Nothing is streamed and no media files are used, so nothing on screen can be copyright-flagged.
 
-> **Status:** M4 — Five presets cycle with seamless crossfades, and adaptive quality is active. Full keyboard and Magic Remote controls work, along with fullscreen, wake lock and cursor hiding. Verified on an LG webOS TV (Mali-G52): 59 fps during crossfades at quality level L0. Next: M5 soak test on the TV. See [`manifest.md`](manifest.md) for live project state and [`docs/architecture.md`](docs/architecture.md) for the approved design.
+> **Status:** M4 complete. Five presets cycle with seamless crossfades, adaptive quality is on, and remote control, fullscreen and kiosk mode all work. Verified on an LG webOS TV (Mali-G52) at 59 fps mid-crossfade. **Next:** deploy to Netlify, then run the M5 soak test (60 min, then 4 h). See [`manifest.md`](manifest.md) for live project state and [`docs/architecture.md`](docs/architecture.md) for the design.
+
+## Why it works this way
+
+### 1. The TV's own GPU renders every pixel
+
+Most "visualizer" backdrops are videos: a server streams megabytes per second to the TV, and the TV just decodes them. This app works the other way around.
+
+- **The host only delivers a tiny static bundle, once:** about 55 kB gzipped (~150 kB raw) of JavaScript plus a stylesheet. After that the server has nothing more to send.
+- **The TV's graphics chip does all the work.** On the target LG TV that's a Mali-G52. Each preset is a small GLSL program (WebGL1 / GLSL ES 1.00) that computes the colour of every pixel from coordinates, time and a random seed, 60 times a second.
+- **The visuals never end or repeat.** Each preset activation gets a fresh seed, colour palette and parameters. There is no video file to loop and no frame cache to fill up.
+
+### 2. Works offline, with zero copyright risk
+
+- **No network needed after load.** Once the page has loaded, it uses zero bandwidth and makes no API calls. It loads no fonts or CDN files, and needs no internet connection to keep running. Unplug the router mid-set and the visuals carry on.
+  - **Fully offline setup:** serve the build from a PC on the same Wi-Fi with `npm run build && npm run preview`, and open the `Network:` URL on the TV. No internet access is needed at all.
+  - **Why not open the file directly?** Opening `dist/index.html` straight from disk (`file://`) is not supported, because browsers block its scripts there.
+  - **After a reload:** a reload re-fetches the ~150 kB bundle. True offline-first caching (a Service Worker) is a planned option, see `docs/architecture.md` §10.
+- **Enforced, not just promised.** The Content Security Policy (`default-src 'none'`, `connect-src 'self'`) blocks every third-party request.
+- **Nothing copyrighted on screen.** The repository contains no images, video, music, fonts or third-party art. Everything you see is computed by our own shader code at runtime. That removes the TikTok Live takedown risk that comes with playing licensed or found visuals behind a set.
+
+### How it works, in plain English
+
+1. **Load.** The TV's browser downloads one ES5 JavaScript bundle. It's built for very old webOS Chromium (version 38 and up).
+2. **Compile.** The first shader preset compiles right away, so there's something on screen immediately. The rest compile one per frame in the background.
+3. **Render.** Each frame, the current preset draws into an offscreen image at half resolution, which saves GPU work. A final pass scales it up to full screen and adds a light dither to hide colour banding.
+4. **Cycle.** Every 45 s (configurable), a "director" picks the next preset and crossfades to it over 6 s. A crossfade only starts once the next shader is ready, so there's never a black frame.
+5. **Self-protect.** A quality governor watches frame times and lowers the resolution if the TV can't keep up. If the GPU driver resets, the app rebuilds all its graphics resources and fades back in. The math is built so it doesn't lose precision over very long sessions.
 
 ## Goals
 
@@ -17,6 +44,8 @@ A 100% procedural, zero-copyright psychedelic visual backdrop for the TV behind 
 Requires Node.js 20.19+ or 22.12+ (see `.nvmrc`).
 
 ```bash
+git clone https://github.com/sbogucki12/dj-stream-background-generator.git
+cd dj-stream-background-generator
 npm install
 npm run dev       # local dev server (native ESM, hot reload)
 npm run build     # type-check, build, downlevel legacy bundle to ES5, verify CSP
@@ -40,6 +69,12 @@ Useful URL parameters:
 - `?scale=0.75`
 - `?preset=kaleido-mandala` (the first preset to show)
 - `?governor=0` (disables adaptive quality)
+
+All parameters are validated:
+- Out-of-range or non-decimal numbers fall back to the default. Ranges: `cycle` 5–3600, `fade` 0.5–60 (and always shorter than `cycle`), `scale` 0.1–1, `dpr` 0.5–3.
+- `seed` must be an integer from 0 to 4294967295.
+- `preset` must be a kebab-case id.
+- Each rejected value logs one `[dj] config:` warning to the console. Bad parameters never stop the app from starting.
 
 ### What to verify (M4)
 
@@ -105,7 +140,7 @@ The pointer auto-hides after 3 s. A screen wake lock is requested where the brow
 
 Everything is configured in [`netlify.toml`](netlify.toml): build command, publish directory, Node version, SPA fallback, caching, and a strict Content Security Policy. No environment variables are required.
 
-1. In Netlify, choose **Add new site → Import an existing project → GitHub**, then pick this repository.
+1. In Netlify, choose **Add new site → Import an existing project → GitHub**, then pick `sbogucki12/dj-stream-background-generator`.
 2. Leave the detected settings as they are. They come from `netlify.toml`: build command `npm run build`, publish directory `dist`, Node 22.
 3. Deploy. The build fails loudly if the ES5 or CSP guards fail, so a green deploy means the TV bundle is valid.
 4. On the TV, open the site URL and bookmark it. Click once (or press OK) for fullscreen.
@@ -159,6 +194,19 @@ Each activation gets a random palette from 8 cosine-palette families and randomi
 The presets are tuned for a Mali-G52 at render scale 0.5:
 - Fixed-count loops, no textures, and at most ~30 hash evaluations per pixel.
 - All motion is periodic in `u_phase`, so it loops seamlessly for any session length.
+
+## Adding a preset
+
+Create `src/presets/<id>/frag.glsl` and `src/presets/<id>/preset.ts`, then add the preset to the `PRESETS` array in `src/presets/index.ts`. Follow the authoring rules in [`docs/architecture.md`](docs/architecture.md) §2 and the step-by-step checklist in §10.
+
+## Security
+
+- **Strict CSP:** `default-src 'none'`. The only allowed scripts are our own bundle plus one hash-pinned inline loader. A build guard (`scripts/verify-csp.mjs`) checks that hash.
+- **Other headers:** `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, and a Permissions-Policy that denies camera, microphone and geolocation.
+- **No HTML injection:** the app never writes HTML from strings. All text goes through `textContent`.
+- **Validated input:** URL parameters are parsed into a prototype-less object, capped at 32 pairs and validated against strict patterns.
+- **No secrets:** there are no runtime dependencies, no network calls and no secrets.
+- **Dependency audit:** `npm audit` reports 0 vulnerabilities (2026-11-30). All dependencies are build-time only.
 
 ## Copyright policy
 
